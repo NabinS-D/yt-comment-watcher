@@ -291,7 +291,7 @@ def _validate_text(
         if rep:
             return f"repeated phrase from earlier in thread: '{rep}'"
     emoji_count = len(_HAS_EMOJI_RE.findall(text))
-    if emoji_count > 3:
+    if emoji_count > 5:
         return f"too many emojis ({emoji_count})"
     if require_emoji and emoji_count == 0:
         return "missing emoji"
@@ -744,8 +744,9 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
     own_handle = (ch_resp["items"][0]["snippet"].get("customUrl") or "").lstrip("@").lower()
     uploads_id = ch_resp["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"]
 
+    # Pull 50 from uploads so scheduled/private Shorts at the top never crowd out public videos
     pl_items = yt.playlistItems().list(
-        part="snippet", playlistId=uploads_id, maxResults=VIDEOS_PER_CHANNEL
+        part="snippet", playlistId=uploads_id, maxResults=50
     ).execute().get("items", [])
     video_ids = [i["snippet"]["resourceId"]["videoId"] for i in pl_items]
     if not video_ids:
@@ -760,6 +761,8 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
         pub_dt = parse_dt(v["snippet"].get("publishedAt", ""))
         if pub_dt and pub_dt >= cutoff:
             videos.append(v)
+    videos.sort(key=lambda v: v["snippet"].get("publishedAt", ""), reverse=True)
+    videos = videos[:VIDEOS_PER_CHANNEL]
 
     print(f"\n[{ch['name']}] scanning {len(videos)} public video(s) from last {WINDOW_DAYS}d")
 
