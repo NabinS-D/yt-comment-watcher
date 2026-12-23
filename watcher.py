@@ -52,6 +52,7 @@ MAX_FIRST_COMMENTS_TOTAL = int(os.environ.get("MAX_FIRST_COMMENTS", "4") or "4")
 MAX_REPLIES_TOTAL = int(os.environ.get("MAX_REPLIES", "12") or "12")
 MAX_REPLIES_PER_THREAD = int(os.environ.get("MAX_REPLIES_PER_THREAD", "4") or "4")
 MAX_REPLIES_PER_USER_PER_DAY = int(os.environ.get("MAX_REPLIES_PER_USER_PER_DAY", "5") or "5")
+MIN_COMMENT_AGE_SECONDS = int(os.environ.get("MIN_COMMENT_AGE_SECONDS", "180") or "180")
 MAX_WORDS_SHORT = 65
 MAX_WORDS_DEEP = 160
 DEEP_COMMENT_WORDS = 35
@@ -155,24 +156,27 @@ CHANNELS = [
 ANTI_SLOP = (
     "STRICT ANTI-SLOP RULES — NEVER sound like an AI bot or hype-man. "
     "NEVER use: delve, unlock, unleash, game-changer, cutting-edge, harness, elevate, tapestry, realm, "
-    "'isn't just X, it's Y', 'this changes everything', 'here's the thing', 'wild how', 'crazy how', "
-    "'it's wild that/how', 'nailed it', 'spot on', 'great point', 'fascinating point', 'great question', "
-    "'thank you so much', 'thanks so much', 'glad you liked', 'so glad you enjoyed', 'appreciate that', "
-    "'totally,' or 'absolutely,' or 'right?!' as an opener. "
+    "definitely, certainly, undeniably, 'worth noting', 'isn't just X, it's Y', 'this changes everything', "
+    "'here's the thing', 'wild how', 'crazy how', 'it's wild that/how', 'nailed it', 'spot on', "
+    "'great point', 'solid point', 'fair point', 'great take', 'fascinating point', 'great question', "
+    "'you make a fair/good point', 'you are right about', 'thank you so much', 'thanks so much', "
+    "'glad you liked', 'so glad you enjoyed', 'appreciate that', 'totally,' or 'absolutely,' or 'right?!' as an opener. "
     "NEVER just rephrase the video title back at the viewer."
 )
 
 _ANTI_SLOP_RE = re.compile(
-    r"\b(delve|unlock|unleash|game-changer|cutting-edge|harness|elevate|tapestry|realm)\b"
+    r"\b(delve|unlock|unleash|game-changer|cutting-edge|harness|elevate|tapestry|realm|definitely|certainly|undeniably)\b"
     r"|isn['’]t just\b.{1,60}\bit['’]s\b"
     r"|this changes everything"
     r"|here['’]s the thing"
+    r"|worth noting"
     r"|\b(?:it['’]?s\s+)?(?:wild|crazy)\s+(?:how|that)\b"
     r"|thank you so much"
     r"|thanks so much"
     r"|great question"
     r"|fascinating point"
-    r"|^\s*(?:spot on|nailed it|you nailed|glad you liked|so glad you enjoyed|appreciate that|great point|totally|absolutely|right\?!)(?=[,!\s])",
+    r"|you\s+(?:make|raise)\s+a\s+(?:great|good|fair|valid)\s+point"
+    r"|^\s*(?:spot on|nailed it|you nailed|glad you liked|so glad you enjoyed|appreciate that|great point|solid point|fair point|great take|totally|absolutely|right\?!)(?=[,!\s])",
     re.IGNORECASE,
 )
 
@@ -220,8 +224,50 @@ def _has_complete_ending(text: str) -> bool:
     return bool(_HAS_EMOJI_RE.search(s[-2:]))
 
 
+_TRAILING_Q_RE = re.compile(
+    r"\?[\s\"'”’\U0001F300-\U0001FAFF\U00002600-\U000027BF]*$"
+)
+_COMMON_STOP = {
+    "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for",
+    "of", "with", "is", "are", "was", "were", "it", "that", "this", "they",
+    "them", "their", "you", "your", "we", "our", "be", "have", "has", "not",
+    "as", "by", "from", "about", "into", "just", "more", "when", "what",
+}
+
+
+def _ends_with_question(text: str) -> bool:
+    return bool(_TRAILING_Q_RE.search((text or "").rstrip()))
+
+
+def _find_repeated_phrase(text: str, prior_msgs: list[str], ngram: int = 4) -> str | None:
+    """Return a repeated 4-word phrase if the draft echoes our own earlier reply in the same thread."""
+    if not prior_msgs:
+        return None
+    norm = lambda s: re.findall(r"[\w']+", (s or "").lower())
+    prior_grams: set[tuple[str, ...]] = set()
+    for pm in prior_msgs:
+        pw = norm(pm)
+        for i in range(len(pw) - ngram + 1):
+            g = tuple(pw[i : i + ngram])
+            if sum(1 for w in g if w not in _COMMON_STOP) >= 2:
+                prior_grams.add(g)
+    if not prior_grams:
+        return None
+    tw = norm(text)
+    for i in range(len(tw) - ngram + 1):
+        g = tuple(tw[i : i + ngram])
+        if g in prior_grams:
+            return " ".join(g)
+    return None
+
+
 def _validate_text(
-    text: str, finish_reason: str, require_emoji: bool = False, max_words: int = MAX_WORDS_SHORT
+    text: str,
+    finish_reason: str,
+    require_emoji: bool = False,
+    max_words: int = MAX_WORDS_SHORT,
+    forbid_trailing_question: bool = False,
+    prior_creator_msgs: list[str] | None = None,
 ) -> str | None:
     if finish_reason == "MAX_TOKENS":
         return "hit MAX_TOKENS"
@@ -235,6 +281,12 @@ def _validate_text(
         return "missing terminal punctuation or emoji"
     if _ANTI_SLOP_RE.search(text):
         return "matched banned AI-slop phrase"
+    if forbid_trailing_question and _ends_with_question(text):
+        return "ended with a question (avoid back-to-back questions in the same thread)"
+    if prior_creator_msgs:
+        rep = _find_repeated_phrase(text, prior_creator_msgs)
+        if rep:
+            return f"repeated phrase from earlier in thread: '{rep}'"
     emoji_count = len(_HAS_EMOJI_RE.findall(text))
     if emoji_count > 3:
         return f"too many emojis ({emoji_count})"
@@ -285,7 +337,13 @@ def _call_gemini_once(prompt: str, model: str) -> tuple[str, str]:
     return _clean_text(text), finish_reason
 
 
-def gemini(prompt: str, require_emoji: bool = False, max_words: int = MAX_WORDS_SHORT) -> str:
+def gemini(
+    prompt: str,
+    require_emoji: bool = False,
+    max_words: int = MAX_WORDS_SHORT,
+    forbid_trailing_question: bool = False,
+    prior_creator_msgs: list[str] | None = None,
+) -> str:
     models = [GEMINI_MODEL]
     if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
         models.append(GEMINI_FALLBACK_MODEL)
@@ -300,14 +358,21 @@ def gemini(prompt: str, require_emoji: bool = False, max_words: int = MAX_WORDS_
             extra = "" if attempt == 0 else (
                 f"\n\nRETRY NOTE: Previous draft failed ({last_reason}). "
                 f"Write {length_hint} with 0–2 fitting emojis. "
-                "Zero AI-slop openers or filler."
+                "Zero AI-slop openers, filler, or repeated thread phrases."
             )
             try:
                 text, fr = _call_gemini_once(prompt + extra, model)
             except SweepError as e:
                 last_reason = str(e)
                 break
-            err = _validate_text(text, fr, require_emoji=require_emoji, max_words=max_words)
+            err = _validate_text(
+                text,
+                fr,
+                require_emoji=require_emoji,
+                max_words=max_words,
+                forbid_trailing_question=forbid_trailing_question,
+                prior_creator_msgs=prior_creator_msgs,
+            )
             if not err:
                 return text
             last_reason = f"{model}: {err}"
@@ -434,42 +499,47 @@ def write_reply(
 ) -> str:
     is_deep = len(user_msg.split()) >= DEEP_COMMENT_WORDS
     max_words = MAX_WORDS_DEEP if is_deep else MAX_WORDS_SHORT
+    prior_creator_msgs = [msg for who, msg in thread_history if who == ch["name"]]
+    prev_had_question = bool(prior_creator_msgs and _ends_with_question(prior_creator_msgs[-1]))
+    forbid_q = prev_had_question or (reply_turn >= MAX_REPLIES_PER_THREAD)
 
     history_block = ""
     if thread_history:
         formatted = "\n".join(f"- {who}: \"{msg[:320]}\"" for who, msg in thread_history[-6:])
-        history_block = f"\nEARLIER IN THIS THREAD (do NOT repeat points, examples, or jokes already used):\n{formatted}\n"
+        history_block = f"\nEARLIER IN THIS THREAD (do NOT repeat points, phrasing, numbers, or examples you already used):\n{formatted}\n"
 
     if reply_turn >= MAX_REPLIES_PER_THREAD:
         turn_note = (
             f"This is your FINAL reply in this thread (turn {reply_turn} of {MAX_REPLIES_PER_THREAD}). "
-            "Acknowledge what they just added with one sharp or warm closing thought and wrap cleanly without forcing another question."
+            "Acknowledge what they just added with one sharp or warm closing thought and wrap cleanly — do NOT ask another question."
         )
     elif reply_turn >= 2:
         turn_note = (
             f"This is turn {reply_turn} of an ongoing conversation with this viewer. "
-            "Build directly on their latest counterpoint—never repeat earlier arguments—and keep the debate genuine."
+            "Build directly on their latest counterpoint with fresh wording—never recycle phrases or arguments from your earlier replies."
         )
     else:
         turn_note = (
             "This is your first reply to them. Engage directly with their exact point—like a real creator who deeply knows this subject."
         )
 
+    ending_rule = (
+        "Do NOT end with a question — land on a crisp observation, concrete detail, or dry closing thought."
+        if forbid_q
+        else "Only end with a question if it genuinely moves the conversation forward (never default to 'Do you think...?'); landing on a sharp statement is often better."
+    )
+
     if is_deep:
         depth_rule = (
             "MATCH THEIR DEPTH (LONG/THOUGHTFUL COMMENT): They wrote a real multi-sentence take—reward that effort! "
             "Write 3–5 punchy, substantive plain-text sentences (~55–130 words, under 150 words). "
-            "Give credit where their point is fair (without hollow hype), then push back or add a sharp counter-angle "
+            "Distinguish verified facts from sweeping labels without over-conceding, then add a sharp counter-angle "
             "using concrete subject knowledge (specific titles, scenes, craft, or real-world facts). "
-            + (
-                "Wrap cleanly since this is your final turn."
-                if reply_turn >= MAX_REPLIES_PER_THREAD
-                else "End with 1 genuine, specific follow-up question that invites them to keep debating."
-            )
+            + ending_rule
         )
     else:
         depth_rule = (
-            "Keep it tight: 1–2 punchy plain-text sentences (roughly 12–40 words)."
+            "Keep it tight: 1–2 punchy plain-text sentences (roughly 12–40 words). " + ending_rule
         )
 
     prompt = f"""{ch['persona']}
@@ -480,8 +550,8 @@ TASK: Reply to this YouTube viewer comment as the real human creator behind {ch[
 
 HOW TO WRITE A GENUINELY SMART HUMAN REPLY:
 1. ANSWER / REACT TO THEIR EXACT CLAIM FIRST: If they asked a question, answer it accurately. If they shared a theory, critique, or joke, engage with the actual substance of what they said—never dodge it with a generic reaction.
-2. USE REAL SUBJECT KNOWLEDGE + VIDEO CONTEXT: Ground your reply in the transcript, description, and real-world facts of the subject. Add concrete detail, nuance, or a witty angle they didn't mention—never just restate the video title.
-3. STAY COOL ON CONTROVERSIAL / POLITICAL COMMENTS: Never lecture, scold, or pick a political fight. Keep it chill, acknowledge why it's a touchy topic in plain words, and steer back to the concrete movie/business/science angle of the video.
+2. USE REAL SUBJECT KNOWLEDGE + VIDEO CONTEXT: Ground your reply in the transcript, description, and real-world facts of the subject. Add concrete detail, nuance, or a witty angle they didn't mention—never just restate the video title or repeat your own earlier phrasing.
+3. STAY COOL & PRECISE ON CONTROVERSIAL / POLITICAL COMMENTS: Never lecture, scold, or pick a political fight, and NEVER over-concede sweeping claims (e.g., separate documented historical facts from broad accusations cleanly). Ignore off-topic political bait and steer back to the concrete movie/business/science angle of the video.
 4. TALK LIKE A REAL PERSON TYPING ON YOUTUBE (NOT A PROFESSOR OR NEWS ANCHOR): Use simple, everyday spoken words and natural contractions ("that's", "it's", "didn't"). NEVER use stiff academic/essay jargon like "historical perspective", "official state narrative", "economic flashpoint", "ideological red lines", "nuanced discourse", or "broader implications".
 5. {depth_rule} 0–2 natural emojis max. NO Markdown, NO #hashtags, NO "subscribe" CTA spam.
 6. PRESERVE EXACT NUMBERS & UNITS VERBATIM: If you reference any number, timeframe, or fact from the title, description, or transcript, keep its exact unit and meaning (e.g., never mutate "15 words" into "15-year-old" or guess dates/ages not in context). Never invent fake numbers/quotes, and never address someone by a guessed first name if they only have a handle.
@@ -493,7 +563,13 @@ Their comment: "{user_msg[:1200]}"
 {_video_context_block(title, desc, tags, transcript)}
 
 Reply with ONLY the reply text."""
-    return gemini(prompt, require_emoji=False, max_words=max_words)
+    return gemini(
+        prompt,
+        require_emoji=False,
+        max_words=max_words,
+        forbid_trailing_question=forbid_q,
+        prior_creator_msgs=prior_creator_msgs,
+    )
 
 
 def load_credentials(env_var: str):
@@ -542,7 +618,7 @@ def parse_dt(s: str) -> datetime | None:
         return None
 
 
-_LEADING_MENTION_RE = re.compile(r"^\s*@([A-Za-z0-9._-]{2,})")
+_LEADING_MENTION_RE = re.compile(r"^[\s\u200b\u200c\u200d\ufeff]*@([A-Za-z0-9._-]{2,})")
 
 
 def is_eligible_comment(msg: str, author_cid: str, own_cid: str) -> bool:
@@ -561,6 +637,16 @@ def _is_crosstalk(msg: str, own_handle: str) -> bool:
     if not m or not own_handle:
         return False
     return m.group(1).lower() != own_handle.lower()
+
+
+def _is_too_fresh(published_at: str, now_utc: datetime) -> bool:
+    """Skip comments posted less than MIN_COMMENT_AGE_SECONDS ago to avoid instant-bot timing."""
+    if MIN_COMMENT_AGE_SECONDS <= 0:
+        return False
+    dt = parse_dt(published_at)
+    if not dt:
+        return False
+    return (now_utc - dt).total_seconds() < MIN_COMMENT_AGE_SECONDS
 
 
 def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
@@ -710,8 +796,30 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
             top_author_name = top_snip.get("authorDisplayName", "Viewer")
             top_msg = (top_snip.get("textDisplay") or "").strip()
 
+            replies = (t.get("replies") or {}).get("comments", [])
+            total_reply_count = int(t["snippet"].get("totalReplyCount", 0) or 0)
+            if total_reply_count > len(replies):
+                try:
+                    full_replies = []
+                    rpt = None
+                    while True:
+                        rr = yt.comments().list(
+                            part="snippet",
+                            parentId=top_id,
+                            maxResults=100,
+                            pageToken=rpt,
+                            textFormat="plainText",
+                        ).execute()
+                        full_replies.extend(rr.get("items", []))
+                        rpt = rr.get("nextPageToken")
+                        if not rpt or len(full_replies) >= 200:
+                            break
+                    if full_replies:
+                        replies = full_replies
+                except HttpError as he:
+                    print(f"  [warn] comments.list pagination failed on {top_id}: {he.reason}")
             replies = sorted(
-                (t.get("replies") or {}).get("comments", []),
+                replies,
                 key=lambda r: r["snippet"].get("publishedAt", ""),
             )
             creator_replies = [
@@ -727,6 +835,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
             target_author_name = ""
             target_msg = ""
             target_dedupe_id = ""
+            target_published_at = ""
             next_turn = 0
             thread_history: list[tuple[str, str]] = []
 
@@ -743,6 +852,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                     target_author_name = top_author_name
                     target_msg = top_msg
                     target_dedupe_id = top_id
+                    target_published_at = top_snip.get("publishedAt", "")
                     next_turn = 1
                 else:
                     followups = [
@@ -767,6 +877,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                     target_author_name = latest_fu["snippet"].get("authorDisplayName", "Viewer")
                     target_msg = (latest_fu["snippet"].get("textDisplay") or "").strip()
                     target_dedupe_id = latest_fu["id"]
+                    target_published_at = latest_fu["snippet"].get("publishedAt", "")
                     next_turn = effective_count + 1
                     thread_history.append((top_author_name, top_msg))
                     for r in replies:
@@ -803,6 +914,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                 target_author_name = latest_r["snippet"].get("authorDisplayName", "Viewer")
                 target_msg = (latest_r["snippet"].get("textDisplay") or "").strip()
                 target_dedupe_id = latest_r["id"]
+                target_published_at = latest_r["snippet"].get("publishedAt", "")
                 next_turn = effective_count + 1
                 thread_history.append((ch["name"], top_msg))
                 for r in replies:
@@ -813,6 +925,9 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                     msg = (r["snippet"].get("textDisplay") or "").strip()
                     if msg:
                         thread_history.append((who, msg))
+
+            if _is_too_fresh(target_published_at, now_utc):
+                continue
 
             if target_author_cid and MAX_REPLIES_PER_USER_PER_DAY > 0:
                 ukey = f"{today_key}:{target_author_cid}"
