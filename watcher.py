@@ -45,8 +45,8 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() o
 GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 MISTRAL_KEY = os.environ.get("MISTRAL_API_KEY", "").strip()
-MISTRAL_MODEL = os.environ.get("MISTRAL_MODEL", "mistral-5-nano").strip() or "mistral-5-nano"
-MISTRAL_FALLBACK_MODEL = os.environ.get("MISTRAL_FALLBACK_MODEL", "mistral-medium-latest").strip() or "mistral-medium-latest"
+MISTRAL_MODEL = os.environ.get("MISTRAL_MODEL", "mistral-medium-latest").strip() or "mistral-medium-latest"
+MISTRAL_FALLBACK_MODEL = os.environ.get("MISTRAL_FALLBACK_MODEL", "ministral-14b-latest").strip() or "ministral-14b-latest"
 DRY_RUN = os.environ.get("DRY_RUN", "1") == "1"
 
 WINDOW_DAYS = int(os.environ.get("WINDOW_DAYS", "14") or "14")
