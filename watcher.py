@@ -18,6 +18,7 @@ Runtime state is persisted in state/yt_watcher_state.json (via actions/cache).
 """
 
 import base64
+import csv
 import json
 import os
 import pickle
@@ -60,6 +61,22 @@ REQUEST_TIMEOUT = 25
 
 STATE_DIR = Path(__file__).parent / "state"
 STATE_FILE = STATE_DIR / "yt_watcher_state.json"
+LOG_DIR = Path(__file__).parent / "logs"
+ACTIVITY_JSONL = LOG_DIR / "activity_log.jsonl"
+ACTIVITY_CSV = LOG_DIR / "activity_log.csv"
+ACTIVITY_FIELDS = [
+    "timestamp_utc",
+    "channel",
+    "action",
+    "turn",
+    "video_id",
+    "video_url",
+    "video_title",
+    "viewer_handle",
+    "viewer_comment",
+    "our_reply",
+    "posted_comment_id",
+]
 
 CHANNELS = [
     {
@@ -503,6 +520,19 @@ def save_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def log_activity(record: dict) -> None:
+    """Append a live posted comment/reply record to logs/activity_log.{jsonl,csv}."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with ACTIVITY_JSONL.open("a", encoding="utf-8") as jf:
+        jf.write(json.dumps(record, ensure_ascii=False) + "\n")
+    write_header = not ACTIVITY_CSV.exists() or ACTIVITY_CSV.stat().st_size == 0
+    with ACTIVITY_CSV.open("a", encoding="utf-8", newline="") as cf:
+        writer = csv.DictWriter(cf, fieldnames=ACTIVITY_FIELDS)
+        if write_header:
+            writer.writeheader()
+        writer.writerow({k: record.get(k, "") for k in ACTIVITY_FIELDS})
+
+
 def parse_dt(s: str) -> datetime | None:
     if not s:
         return None
@@ -641,6 +671,21 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                             },
                         ).execute()
                         first_commented[vid] = res.get("id", "posted")
+                        log_activity(
+                            {
+                                "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                "channel": ch["name"],
+                                "action": "first_comment",
+                                "turn": 0,
+                                "video_id": vid,
+                                "video_url": f"https://www.youtube.com/watch?v={vid}",
+                                "video_title": title,
+                                "viewer_handle": "",
+                                "viewer_comment": "",
+                                "our_reply": text,
+                                "posted_comment_id": res.get("id", ""),
+                            }
+                        )
                         print(f"  [POSTED first] {vid} ({res.get('id')})\n    {text}")
                     except HttpError as he:
                         print(f"  [warn] insert first-comment on {vid}: {he.reason}")
@@ -810,6 +855,21 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                     if target_author_cid:
                         ukey = f"{today_key}:{target_author_cid}"
                         user_daily[ukey] = user_daily.get(ukey, 0) + 1
+                    log_activity(
+                        {
+                            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "channel": ch["name"],
+                            "action": "reply",
+                            "turn": next_turn,
+                            "video_id": vid,
+                            "video_url": f"https://www.youtube.com/watch?v={vid}",
+                            "video_title": title,
+                            "viewer_handle": target_author_name,
+                            "viewer_comment": target_msg,
+                            "our_reply": text,
+                            "posted_comment_id": res.get("id", ""),
+                        }
+                    )
                     print(f"  [POSTED reply t{next_turn}] to {target_author_name} ({res.get('id')})\n    -> {text}")
                 except HttpError as he:
                     print(f"  [warn] insert reply on {top_id}: {he.reason}")

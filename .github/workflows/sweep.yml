@@ -9,7 +9,7 @@ on:
         default: ''
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: yt-comment-watcher
@@ -58,3 +58,15 @@ jobs:
         with:
           path: state/yt_watcher_state.json
           key: yt-watcher-state-${{ github.run_id }}
+
+      - name: Commit activity log (if updated)
+        if: always()
+        run: |
+          if [ -n "$(git status --porcelain logs/)" ]; then
+            git config user.name "yt-comment-watcher[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add logs/activity_log.csv logs/activity_log.jsonl
+            git commit -m "Log YouTube comment activity [skip ci]"
+            git pull --rebase --autostash origin main || true
+            git push origin HEAD:main
+          fi
