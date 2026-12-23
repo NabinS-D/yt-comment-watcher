@@ -616,7 +616,7 @@ TASK: Reply to this YouTube viewer comment as the real human creator behind {ch[
 {turn_note}
 
 HOW TO WRITE A GENUINELY SMART HUMAN REPLY:
-1. ANSWER / REACT TO THEIR EXACT CLAIM FIRST: If they asked a question, answer it accurately. If they shared a theory, critique, or joke, engage with the actual substance of what they said—never dodge it with a generic reaction.
+1. ANSWER / REACT TO THEIR EXACT LATEST MESSAGE FIRST: Focus strictly on what they just wrote below (use earlier thread history only to avoid repeating yourself, never to drift onto an earlier topic). If they asked a question, answer it accurately; if they shared a theory, critique, or joke, engage with its actual substance—never dodge it with a generic reaction.
 2. USE REAL SUBJECT KNOWLEDGE + VIDEO CONTEXT: Ground your reply in the transcript, description, and real-world facts of the subject. Add concrete detail, nuance, or a witty angle they didn't mention—never just restate the video title or repeat your own earlier phrasing.
 3. STAY COOL & PRECISE ON CONTROVERSIAL / POLITICAL COMMENTS: Never lecture, scold, or pick a political fight, and NEVER over-concede sweeping claims (e.g., separate documented historical facts from broad accusations cleanly). Ignore off-topic political bait and steer back to the concrete movie/business/science angle of the video.
 4. TALK LIKE A REAL PERSON TYPING ON YOUTUBE (NOT A PROFESSOR OR NEWS ANCHOR): Use simple, everyday spoken words and natural contractions ("that's", "it's", "didn't"). NEVER use stiff academic/essay jargon like "historical perspective", "official state narrative", "economic flashpoint", "ideological red lines", "nuanced discourse", or "broader implications".
@@ -1002,6 +1002,10 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
             r_txt = r["snippet"].get("textDisplay", "")
             if r_cid == own_cid or r["id"] in replied_ids:
                 return False
+            # YouTube Data API v3 cannot nest replies under a sub-comment; skip third-party
+            # replies inside another viewer's thread so we never post a flat reply under the wrong person.
+            if top_author_cid != own_cid and r_cid != top_author_cid:
+                return False
             if not is_eligible_comment(r_txt, r_cid, own_cid):
                 return False
             if _is_crosstalk(r_txt, own_handle):
@@ -1013,7 +1017,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
             user_turns = thread_user_counts.get(f"{top_id}:{r_cid}", 0) if r_cid else 0
             if user_turns >= MAX_REPLIES_PER_THREAD:
                 return False
-            # Past the base thread cap (4), only jump in when a viewer explicitly tags our @handle
+            # Past the base thread cap (4), only jump in when the viewer explicitly tags our @handle
             if over_base_cap and not _mentions_own_handle(r_txt, own_handle):
                 return False
             return True
@@ -1047,10 +1051,13 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                     if r["id"] == latest_fu["id"]:
                         break
                     r_cid = (r["snippet"].get("authorChannelId") or {}).get("value", "")
-                    who = ch["name"] if r_cid == own_cid else r["snippet"].get("authorDisplayName", "Viewer")
+                    if r_cid not in (own_cid, target_author_cid):
+                        continue
                     msg = (r["snippet"].get("textDisplay") or "").strip()
-                    if msg:
-                        thread_history.append((who, msg))
+                    if not msg or (r_cid == target_author_cid and _is_crosstalk(msg, own_handle)):
+                        continue
+                    who = ch["name"] if r_cid == own_cid else r["snippet"].get("authorDisplayName", "Viewer")
+                    thread_history.append((who, msg))
         else:
             unanswered = [r for r in replies if _eligible_followup(r)]
             if not unanswered:
@@ -1068,10 +1075,13 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                 if r["id"] == latest_r["id"]:
                     break
                 r_cid = (r["snippet"].get("authorChannelId") or {}).get("value", "")
-                who = ch["name"] if r_cid == own_cid else r["snippet"].get("authorDisplayName", "Viewer")
+                if r_cid not in (own_cid, target_author_cid):
+                    continue
                 msg = (r["snippet"].get("textDisplay") or "").strip()
-                if msg:
-                    thread_history.append((who, msg))
+                if not msg or (r_cid == target_author_cid and _is_crosstalk(msg, own_handle)):
+                    continue
+                who = ch["name"] if r_cid == own_cid else r["snippet"].get("authorDisplayName", "Viewer")
+                thread_history.append((who, msg))
 
         if _is_too_fresh(target_published_at, now_utc):
             continue
