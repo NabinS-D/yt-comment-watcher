@@ -1,0 +1,60 @@
+name: YouTube Comment Watcher
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run only (1 = preview, 0 = post live)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yt-comment-watcher
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore watcher state
+        uses: actions/cache/restore@v4
+        with:
+          path: state/yt_watcher_state.json
+          key: yt-watcher-state-${{ github.run_id }}
+          restore-keys: |
+            yt-watcher-state-
+
+      - name: Run YouTube comment watcher sweep
+        env:
+          YT_TOKEN_ND_EXPLAINS: ${{ secrets.YT_TOKEN_ND_EXPLAINS }}
+          YT_TOKEN_SOULBOUND_STUDIO: ${{ secrets.YT_TOKEN_SOULBOUND_STUDIO }}
+          YT_TOKEN_RENUS_DIVINE_DIARY: ${{ secrets.YT_TOKEN_RENUS_DIVINE_DIARY }}
+          YT_TOKEN_SIMPLY_EXPLAINED_3D: ${{ secrets.YT_TOKEN_SIMPLY_EXPLAINED_3D }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
+          GEMINI_FALLBACK_MODEL: ${{ vars.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash' }}
+          DRY_RUN: ${{ inputs.dry_run || vars.DRY_RUN || '1' }}
+        run: python watcher.py
+
+      - name: Save watcher state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state/yt_watcher_state.json
+          key: yt-watcher-state-${{ github.run_id }}
