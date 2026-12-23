@@ -759,65 +759,112 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
         part="snippet", playlistId=uploads_id, maxResults=50
     ).execute().get("items", [])
     video_ids = [i["snippet"]["resourceId"]["videoId"] for i in pl_items]
-    if not video_ids:
-        print(f"[{ch['name']}] no videos found")
-        return
 
-    vid_resp = yt.videos().list(part="snippet,status", id=",".join(video_ids)).execute()
-    videos = []
-    for v in vid_resp.get("items", []):
-        if v.get("status", {}).get("privacyStatus") != "public":
-            continue
-        pub_dt = parse_dt(v["snippet"].get("publishedAt", ""))
-        if pub_dt and pub_dt >= cutoff:
-            videos.append(v)
-    videos.sort(key=lambda v: v["snippet"].get("publishedAt", ""), reverse=True)
-    videos = videos[:VIDEOS_PER_CHANNEL]
-
-    print(f"\n[{ch['name']}] scanning {len(videos)} public video(s) from last {WINDOW_DAYS}d")
-
-    for v in videos:
-        vid = v["id"]
-        title = v["snippet"].get("title", "")
-        desc = v["snippet"].get("description", "")
-        tags = v["snippet"].get("tags") or []
-        transcript_loaded = False
-        transcript = ""
-
-        def get_transcript() -> str:
-            nonlocal transcript_loaded, transcript
-            if not transcript_loaded:
-                transcript = fetch_video_transcript(vid, ch["transcript_langs"], transcript_cache)
-                transcript_loaded = True
-            return transcript
-
-        try:
-            threads_resp = yt.commentThreads().list(
-                part="snippet,replies",
-                videoId=vid,
-                order="time",
-                maxResults=25,
-                textFormat="plainText",
-            ).execute()
-        except HttpError as he:
-            if "commentsDisabled" in str(he):
+    video_meta: dict[str, dict] = {}
+    recent_videos: list[dict] = []
+    if video_ids:
+        vid_resp = yt.videos().list(part="snippet,status", id=",".join(video_ids)).execute()
+        for v in vid_resp.get("items", []):
+            video_meta[v["id"]] = v
+            if v.get("status", {}).get("privacyStatus") != "public":
                 continue
-            print(f"  [warn] commentThreads failed on {vid}: {he.reason}")
-            budget["errors"] += 1
-            continue
+            pub_dt = parse_dt(v["snippet"].get("publishedAt", ""))
+            if pub_dt and pub_dt >= cutoff:
+                recent_videos.append(v)
+        recent_videos.sort(key=lambda v: v["snippet"].get("publishedAt", ""), reverse=True)
+        recent_videos = recent_videos[:VIDEOS_PER_CHANNEL]
 
-        threads = threads_resp.get("items", [])
-        creator_has_top = (vid in first_commented) or any(
-            (t["snippet"]["topLevelComment"]["snippet"].get("authorChannelId") or {}).get("value") == own_cid
-            for t in threads
+    # Step 1: Channel-wide thread scan (1 quota unit) catches comments on ANY video regardless of age
+    threads_by_id: dict[str, dict] = {}
+    used_channel_wide = False
+    try:
+        ch_threads_resp = yt.commentThreads().list(
+            part="snippet,replies",
+            allThreadsRelatedToChannelId=own_cid,
+            order="time",
+            maxResults=50,
+            textFormat="plainText",
+        ).execute()
+        for t in ch_threads_resp.get("items", []):
+            threads_by_id[t["id"]] = t
+        used_channel_wide = True
+    except HttpError as he:
+        print(f"[{ch['name']}] [warn] allThreadsRelatedToChannelId failed ({he.reason}); falling back to per-video scan")
+
+    # Step 2: Batch-fetch older active threads that fell past the top 50 (1 quota unit for up to 25 threads)
+    if used_channel_wide and thread_counts:
+        missing_active = [
+            tid for tid, cnt in list(thread_counts.items())[-25:]
+            if tid not in threads_by_id and cnt < MAX_TOTAL_REPLIES_PER_THREAD
+        ]
+        if missing_active:
+            try:
+                act_resp = yt.commentThreads().list(
+                    part="snippet,replies",
+                    id=",".join(missing_active),
+                    textFormat="plainText",
+                ).execute()
+                for t in act_resp.get("items", []):
+                    threads_by_id[t["id"]] = t
+            except HttpError as he:
+                print(f"  [warn] active-thread batch check failed: {he.reason}")
+
+    # Step 3: Fallback per-video scan (when channel-wide failed) OR check brand-new videos for Pass 1 first-comment
+    videos_with_creator_top: set[str] = set()
+    for t in threads_by_id.values():
+        t_vid = t["snippet"].get("videoId", "")
+        t_cid = (t["snippet"]["topLevelComment"]["snippet"].get("authorChannelId") or {}).get("value", "")
+        if t_vid and t_cid == own_cid:
+            videos_with_creator_top.add(t_vid)
+
+    mode_lbl = "channel-wide(50)+active" if used_channel_wide else "per-video-fallback"
+    print(f"\n[{ch['name']}] mode={mode_lbl} | recent_vids={len(recent_videos)} | threads={len(threads_by_id)}")
+
+    # Pass 1: first comment on new uploads
+    for v in recent_videos:
+        vid = v["id"]
+        needs_per_vid = (not used_channel_wide) or (
+            vid not in first_commented
+            and vid not in videos_with_creator_top
+            and budget["first"] < MAX_FIRST_COMMENTS_TOTAL
         )
+        vid_threads: list[dict] = []
+        if needs_per_vid:
+            try:
+                t_resp = yt.commentThreads().list(
+                    part="snippet,replies",
+                    videoId=vid,
+                    order="time",
+                    maxResults=25,
+                    textFormat="plainText",
+                ).execute()
+                vid_threads = t_resp.get("items", [])
+                for t in vid_threads:
+                    threads_by_id[t["id"]] = t
+            except HttpError as he:
+                if "commentsDisabled" in str(he):
+                    continue
+                print(f"  [warn] commentThreads failed on {vid}: {he.reason}")
+                budget["errors"] += 1
+                continue
 
-        # Pass 1: first comment on new uploads
+        creator_has_top = (
+            (vid in first_commented)
+            or (vid in videos_with_creator_top)
+            or any(
+                (t["snippet"]["topLevelComment"]["snippet"].get("authorChannelId") or {}).get("value") == own_cid
+                for t in vid_threads
+            )
+        )
         if not creator_has_top and budget["first"] < MAX_FIRST_COMMENTS_TOTAL:
+            title = v["snippet"].get("title", "")
+            desc = v["snippet"].get("description", "")
+            tags = v["snippet"].get("tags") or []
+            transcript = fetch_video_transcript(vid, ch["transcript_langs"], transcript_cache)
             fresh_ctas = [c for c in ch["ctas"] if c not in recent_ctas] or ch["ctas"]
             cta = random.choice(fresh_ctas)
             try:
-                text = write_first_comment(ch, title, desc, tags, get_transcript(), cta, recent_openers)
+                text = write_first_comment(ch, title, desc, tags, transcript, cta, recent_openers)
             except SweepError as e:
                 print(f"  [warn] gemini first-comment on {vid}: {e}")
                 budget["errors"] += 1
@@ -864,213 +911,241 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                 if not DRY_RUN:
                     time.sleep(random.uniform(2.0, 4.0))
 
-        # Pass 2: replies to viewer comments (up to MAX_REPLIES_PER_THREAD per thread)
-        for t in threads:
-            if budget["replies"] >= MAX_REPLIES_TOTAL:
-                break
-            top_comment = t["snippet"]["topLevelComment"]
-            top_snip = top_comment["snippet"]
-            top_id = top_comment["id"]
-            top_author_cid = (top_snip.get("authorChannelId") or {}).get("value", "")
-            top_author_name = top_snip.get("authorDisplayName", "Viewer")
-            top_msg = (top_snip.get("textDisplay") or "").strip()
+    # Batch-fetch metadata for any older videos discovered via channel-wide comment scan
+    missing_vids = list(dict.fromkeys(
+        t["snippet"].get("videoId", "")
+        for t in threads_by_id.values()
+        if t["snippet"].get("videoId") and t["snippet"].get("videoId") not in video_meta
+    ))
+    for i in range(0, len(missing_vids), 50):
+        try:
+            mv_resp = yt.videos().list(part="snippet,status", id=",".join(missing_vids[i : i + 50])).execute()
+            for mv in mv_resp.get("items", []):
+                video_meta[mv["id"]] = mv
+        except HttpError as he:
+            print(f"  [warn] older video metadata fetch failed: {he.reason}")
 
-            replies = (t.get("replies") or {}).get("comments", [])
-            total_reply_count = int(t["snippet"].get("totalReplyCount", 0) or 0)
-            if total_reply_count > len(replies):
-                try:
-                    full_replies = []
-                    rpt = None
-                    while True:
-                        rr = yt.comments().list(
-                            part="snippet",
-                            parentId=top_id,
-                            maxResults=100,
-                            pageToken=rpt,
-                            textFormat="plainText",
-                        ).execute()
-                        full_replies.extend(rr.get("items", []))
-                        rpt = rr.get("nextPageToken")
-                        if not rpt or len(full_replies) >= 200:
-                            break
-                    if full_replies:
-                        replies = full_replies
-                except HttpError as he:
-                    print(f"  [warn] comments.list pagination failed on {top_id}: {he.reason}")
-            replies = sorted(
-                replies,
-                key=lambda r: r["snippet"].get("publishedAt", ""),
-            )
-            creator_replies = [
-                r for r in replies
-                if (r["snippet"].get("authorChannelId") or {}).get("value", "") == own_cid
-            ]
-            last_creator_dt = max(
-                (parse_dt(r["snippet"].get("publishedAt", "")) for r in creator_replies),
-                default=None,
-            )
+    # Pass 2: replies to viewer comments across ALL discovered threads (any video age)
+    all_threads = sorted(
+        threads_by_id.values(),
+        key=lambda t: t["snippet"]["topLevelComment"]["snippet"].get("publishedAt", ""),
+        reverse=True,
+    )
+    for t in all_threads:
+        if budget["replies"] >= MAX_REPLIES_TOTAL:
+            break
+        vid = t["snippet"].get("videoId", "")
+        v_obj = video_meta.get(vid)
+        if not v_obj or v_obj.get("status", {}).get("privacyStatus") != "public":
+            continue
+        title = v_obj["snippet"].get("title", "")
+        desc = v_obj["snippet"].get("description", "")
+        tags = v_obj["snippet"].get("tags") or []
 
-            target_author_cid = ""
-            target_author_name = ""
-            target_msg = ""
-            target_dedupe_id = ""
-            target_published_at = ""
-            next_turn = 0
-            thread_history: list[tuple[str, str]] = []
+        top_comment = t["snippet"]["topLevelComment"]
+        top_snip = top_comment["snippet"]
+        top_id = top_comment["id"]
+        top_author_cid = (top_snip.get("authorChannelId") or {}).get("value", "")
+        top_author_name = top_snip.get("authorDisplayName", "Viewer")
+        top_msg = (top_snip.get("textDisplay") or "").strip()
 
-            effective_count = max(len(creator_replies), thread_counts.get(top_id, 0))
-            if effective_count >= MAX_TOTAL_REPLIES_PER_THREAD:
+        replies = (t.get("replies") or {}).get("comments", [])
+        total_reply_count = int(t["snippet"].get("totalReplyCount", 0) or 0)
+        if total_reply_count > len(replies):
+            try:
+                full_replies = []
+                rpt = None
+                while True:
+                    rr = yt.comments().list(
+                        part="snippet",
+                        parentId=top_id,
+                        maxResults=100,
+                        pageToken=rpt,
+                        textFormat="plainText",
+                    ).execute()
+                    full_replies.extend(rr.get("items", []))
+                    rpt = rr.get("nextPageToken")
+                    if not rpt or len(full_replies) >= 200:
+                        break
+                if full_replies:
+                    replies = full_replies
+            except HttpError as he:
+                print(f"  [warn] comments.list pagination failed on {top_id}: {he.reason}")
+        replies = sorted(
+            replies,
+            key=lambda r: r["snippet"].get("publishedAt", ""),
+        )
+        creator_replies = [
+            r for r in replies
+            if (r["snippet"].get("authorChannelId") or {}).get("value", "") == own_cid
+        ]
+        last_creator_dt = max(
+            (parse_dt(r["snippet"].get("publishedAt", "")) for r in creator_replies),
+            default=None,
+        )
+
+        target_author_cid = ""
+        target_author_name = ""
+        target_msg = ""
+        target_dedupe_id = ""
+        target_published_at = ""
+        next_turn = 0
+        thread_history: list[tuple[str, str]] = []
+
+        effective_count = max(len(creator_replies), thread_counts.get(top_id, 0))
+        if effective_count >= MAX_TOTAL_REPLIES_PER_THREAD:
+            continue
+        over_base_cap = effective_count >= MAX_REPLIES_PER_THREAD
+
+        def _eligible_followup(r: dict) -> bool:
+            r_cid = (r["snippet"].get("authorChannelId") or {}).get("value", "")
+            r_txt = r["snippet"].get("textDisplay", "")
+            if r_cid == own_cid or r["id"] in replied_ids:
+                return False
+            if not is_eligible_comment(r_txt, r_cid, own_cid):
+                return False
+            if _is_crosstalk(r_txt, own_handle):
+                return False
+            if last_creator_dt is not None:
+                r_dt = parse_dt(r["snippet"].get("publishedAt", "")) or datetime.min.replace(tzinfo=timezone.utc)
+                if r_dt <= last_creator_dt:
+                    return False
+            user_turns = thread_user_counts.get(f"{top_id}:{r_cid}", 0) if r_cid else 0
+            if user_turns >= MAX_REPLIES_PER_THREAD:
+                return False
+            # Past the base thread cap (4), only jump in when a viewer explicitly tags our @handle
+            if over_base_cap and not _mentions_own_handle(r_txt, own_handle):
+                return False
+            return True
+
+        if top_author_cid != own_cid:
+            if not is_eligible_comment(top_msg, top_author_cid, own_cid):
                 continue
-            over_base_cap = effective_count >= MAX_REPLIES_PER_THREAD
-
-            def _eligible_followup(r: dict) -> bool:
-                r_cid = (r["snippet"].get("authorChannelId") or {}).get("value", "")
-                r_txt = r["snippet"].get("textDisplay", "")
-                if r_cid == own_cid or r["id"] in replied_ids:
-                    return False
-                if not is_eligible_comment(r_txt, r_cid, own_cid):
-                    return False
-                if _is_crosstalk(r_txt, own_handle):
-                    return False
-                if last_creator_dt is not None:
-                    r_dt = parse_dt(r["snippet"].get("publishedAt", "")) or datetime.min.replace(tzinfo=timezone.utc)
-                    if r_dt <= last_creator_dt:
-                        return False
-                user_turns = thread_user_counts.get(f"{top_id}:{r_cid}", 0) if r_cid else 0
-                if user_turns >= MAX_REPLIES_PER_THREAD:
-                    return False
-                # Past the base thread cap (4), only jump in when a viewer explicitly tags our @handle
-                if over_base_cap and not _mentions_own_handle(r_txt, own_handle):
-                    return False
-                return True
-
-            if top_author_cid != own_cid:
-                if not is_eligible_comment(top_msg, top_author_cid, own_cid):
+            if effective_count == 0:
+                if top_id in replied_ids:
                     continue
-                if effective_count == 0:
-                    if top_id in replied_ids:
-                        continue
-                    target_author_cid = top_author_cid
-                    target_author_name = top_author_name
-                    target_msg = top_msg
-                    target_dedupe_id = top_id
-                    target_published_at = top_snip.get("publishedAt", "")
-                    next_turn = 1
-                else:
-                    followups = [r for r in replies if _eligible_followup(r)]
-                    if not followups:
-                        continue
-                    latest_fu = followups[-1]
-                    target_author_cid = (latest_fu["snippet"].get("authorChannelId") or {}).get("value", "")
-                    target_author_name = latest_fu["snippet"].get("authorDisplayName", "Viewer")
-                    target_msg = (latest_fu["snippet"].get("textDisplay") or "").strip()
-                    target_dedupe_id = latest_fu["id"]
-                    target_published_at = latest_fu["snippet"].get("publishedAt", "")
-                    prior_user_turns = thread_user_counts.get(f"{top_id}:{target_author_cid}", 0) if target_author_cid else 0
-                    next_turn = (prior_user_turns + 1) if over_base_cap else (effective_count + 1)
-                    thread_history.append((top_author_name, top_msg))
-                    for r in replies:
-                        if r["id"] == latest_fu["id"]:
-                            break
-                        r_cid = (r["snippet"].get("authorChannelId") or {}).get("value", "")
-                        who = ch["name"] if r_cid == own_cid else r["snippet"].get("authorDisplayName", "Viewer")
-                        msg = (r["snippet"].get("textDisplay") or "").strip()
-                        if msg:
-                            thread_history.append((who, msg))
+                target_author_cid = top_author_cid
+                target_author_name = top_author_name
+                target_msg = top_msg
+                target_dedupe_id = top_id
+                target_published_at = top_snip.get("publishedAt", "")
+                next_turn = 1
             else:
-                unanswered = [r for r in replies if _eligible_followup(r)]
-                if not unanswered:
+                followups = [r for r in replies if _eligible_followup(r)]
+                if not followups:
                     continue
-                latest_r = unanswered[-1]
-                target_author_cid = (latest_r["snippet"].get("authorChannelId") or {}).get("value", "")
-                target_author_name = latest_r["snippet"].get("authorDisplayName", "Viewer")
-                target_msg = (latest_r["snippet"].get("textDisplay") or "").strip()
-                target_dedupe_id = latest_r["id"]
-                target_published_at = latest_r["snippet"].get("publishedAt", "")
+                latest_fu = followups[-1]
+                target_author_cid = (latest_fu["snippet"].get("authorChannelId") or {}).get("value", "")
+                target_author_name = latest_fu["snippet"].get("authorDisplayName", "Viewer")
+                target_msg = (latest_fu["snippet"].get("textDisplay") or "").strip()
+                target_dedupe_id = latest_fu["id"]
+                target_published_at = latest_fu["snippet"].get("publishedAt", "")
                 prior_user_turns = thread_user_counts.get(f"{top_id}:{target_author_cid}", 0) if target_author_cid else 0
                 next_turn = (prior_user_turns + 1) if over_base_cap else (effective_count + 1)
-                thread_history.append((ch["name"], top_msg))
+                thread_history.append((top_author_name, top_msg))
                 for r in replies:
-                    if r["id"] == latest_r["id"]:
+                    if r["id"] == latest_fu["id"]:
                         break
                     r_cid = (r["snippet"].get("authorChannelId") or {}).get("value", "")
                     who = ch["name"] if r_cid == own_cid else r["snippet"].get("authorDisplayName", "Viewer")
                     msg = (r["snippet"].get("textDisplay") or "").strip()
                     if msg:
                         thread_history.append((who, msg))
+        else:
+            unanswered = [r for r in replies if _eligible_followup(r)]
+            if not unanswered:
+                continue
+            latest_r = unanswered[-1]
+            target_author_cid = (latest_r["snippet"].get("authorChannelId") or {}).get("value", "")
+            target_author_name = latest_r["snippet"].get("authorDisplayName", "Viewer")
+            target_msg = (latest_r["snippet"].get("textDisplay") or "").strip()
+            target_dedupe_id = latest_r["id"]
+            target_published_at = latest_r["snippet"].get("publishedAt", "")
+            prior_user_turns = thread_user_counts.get(f"{top_id}:{target_author_cid}", 0) if target_author_cid else 0
+            next_turn = (prior_user_turns + 1) if over_base_cap else (effective_count + 1)
+            thread_history.append((ch["name"], top_msg))
+            for r in replies:
+                if r["id"] == latest_r["id"]:
+                    break
+                r_cid = (r["snippet"].get("authorChannelId") or {}).get("value", "")
+                who = ch["name"] if r_cid == own_cid else r["snippet"].get("authorDisplayName", "Viewer")
+                msg = (r["snippet"].get("textDisplay") or "").strip()
+                if msg:
+                    thread_history.append((who, msg))
 
-            if _is_too_fresh(target_published_at, now_utc):
+        if _is_too_fresh(target_published_at, now_utc):
+            continue
+
+        if target_author_cid and MAX_REPLIES_PER_USER_PER_DAY > 0:
+            ukey = f"{today_key}:{target_author_cid}"
+            if user_daily.get(ukey, 0) >= MAX_REPLIES_PER_USER_PER_DAY:
                 continue
 
-            if target_author_cid and MAX_REPLIES_PER_USER_PER_DAY > 0:
-                ukey = f"{today_key}:{target_author_cid}"
-                if user_daily.get(ukey, 0) >= MAX_REPLIES_PER_USER_PER_DAY:
-                    continue
+        transcript = fetch_video_transcript(vid, ch["transcript_langs"], transcript_cache)
+        try:
+            text = write_reply(
+                ch,
+                title,
+                desc,
+                tags,
+                transcript,
+                target_author_name,
+                target_msg,
+                thread_history,
+                next_turn,
+                recent_openers,
+            )
+        except SweepError as e:
+            print(f"  [warn] gemini reply on {target_dedupe_id}: {e}")
+            budget["errors"] += 1
+            continue
 
+        if DRY_RUN:
+            print(f"  [DRY reply t{next_turn}] {target_author_name} ({vid}): {target_msg[:60]}\n    -> {text}")
+        else:
             try:
-                text = write_reply(
-                    ch,
-                    title,
-                    desc,
-                    tags,
-                    get_transcript(),
-                    target_author_name,
-                    target_msg,
-                    thread_history,
-                    next_turn,
-                    recent_openers,
+                res = yt.comments().insert(
+                    part="snippet",
+                    body={
+                        "snippet": {
+                            "parentId": top_id,
+                            "textOriginal": text,
+                        }
+                    },
+                ).execute()
+                replied_ids[target_dedupe_id] = res.get("id", "posted")
+                thread_counts[top_id] = effective_count + 1
+                if target_author_cid:
+                    t_ukey = f"{top_id}:{target_author_cid}"
+                    thread_user_counts[t_ukey] = thread_user_counts.get(t_ukey, 0) + 1
+                    ukey = f"{today_key}:{target_author_cid}"
+                    user_daily[ukey] = user_daily.get(ukey, 0) + 1
+                log_activity(
+                    {
+                        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "channel": ch["name"],
+                        "action": "reply",
+                        "turn": next_turn,
+                        "video_id": vid,
+                        "video_url": f"https://www.youtube.com/watch?v={vid}",
+                        "video_title": title,
+                        "viewer_handle": target_author_name,
+                        "viewer_comment": target_msg,
+                        "our_reply": text,
+                        "posted_comment_id": res.get("id", ""),
+                    }
                 )
-            except SweepError as e:
-                print(f"  [warn] gemini reply on {target_dedupe_id}: {e}")
+                print(f"  [POSTED reply t{next_turn}] to {target_author_name} ({res.get('id')})\n    -> {text}")
+            except HttpError as he:
+                print(f"  [warn] insert reply on {top_id}: {he.reason}")
                 budget["errors"] += 1
                 continue
 
-            if DRY_RUN:
-                print(f"  [DRY reply t{next_turn}] {target_author_name}: {target_msg[:60]}\n    -> {text}")
-            else:
-                try:
-                    res = yt.comments().insert(
-                        part="snippet",
-                        body={
-                            "snippet": {
-                                "parentId": top_id,
-                                "textOriginal": text,
-                            }
-                        },
-                    ).execute()
-                    replied_ids[target_dedupe_id] = res.get("id", "posted")
-                    thread_counts[top_id] = effective_count + 1
-                    if target_author_cid:
-                        t_ukey = f"{top_id}:{target_author_cid}"
-                        thread_user_counts[t_ukey] = thread_user_counts.get(t_ukey, 0) + 1
-                        ukey = f"{today_key}:{target_author_cid}"
-                        user_daily[ukey] = user_daily.get(ukey, 0) + 1
-                    log_activity(
-                        {
-                            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                            "channel": ch["name"],
-                            "action": "reply",
-                            "turn": next_turn,
-                            "video_id": vid,
-                            "video_url": f"https://www.youtube.com/watch?v={vid}",
-                            "video_title": title,
-                            "viewer_handle": target_author_name,
-                            "viewer_comment": target_msg,
-                            "our_reply": text,
-                            "posted_comment_id": res.get("id", ""),
-                        }
-                    )
-                    print(f"  [POSTED reply t{next_turn}] to {target_author_name} ({res.get('id')})\n    -> {text}")
-                except HttpError as he:
-                    print(f"  [warn] insert reply on {top_id}: {he.reason}")
-                    budget["errors"] += 1
-                    continue
-
-            recent_openers.append(_extract_opener(text))
-            del recent_openers[:-OPENER_MEMORY]
-            budget["replies"] += 1
-            if not DRY_RUN:
-                time.sleep(random.uniform(2.0, 4.0))
+        recent_openers.append(_extract_opener(text))
+        del recent_openers[:-OPENER_MEMORY]
+        budget["replies"] += 1
+        if not DRY_RUN:
+            time.sleep(random.uniform(2.0, 4.0))
 
     for d in (first_commented, replied_ids, thread_counts, thread_user_counts):
         if len(d) > 1500:
