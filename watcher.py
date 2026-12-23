@@ -45,8 +45,8 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() o
 GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 MISTRAL_KEY = os.environ.get("MISTRAL_API_KEY", "").strip()
-MISTRAL_MODEL = os.environ.get("MISTRAL_MODEL", "mistral-medium-latest").strip() or "mistral-medium-latest"
-MISTRAL_FALLBACK_MODEL = os.environ.get("MISTRAL_FALLBACK_MODEL", "ministral-14b-latest").strip() or "ministral-14b-latest"
+MISTRAL_MODEL = os.environ.get("MISTRAL_MODEL", "mistral-5-nano").strip() or "mistral-5-nano"
+MISTRAL_FALLBACK_MODEL = os.environ.get("MISTRAL_FALLBACK_MODEL", "mistral-medium-latest").strip() or "mistral-medium-latest"
 DRY_RUN = os.environ.get("DRY_RUN", "1") == "1"
 
 WINDOW_DAYS = int(os.environ.get("WINDOW_DAYS", "14") or "14")
@@ -347,7 +347,7 @@ def _call_mistral_once(prompt: str, model: str) -> tuple[str, str]:
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.8,
-        "max_tokens": 700,
+        "max_tokens": 2000,
     }
     req = urllib.request.Request(
         "https://api.mistral.ai/v1/chat/completions",
@@ -378,7 +378,11 @@ def _call_mistral_once(prompt: str, model: str) -> tuple[str, str]:
             raise SweepError(f"Mistral ({model}) network error: {last_err}")
     try:
         choice = out["choices"][0]
-        text = (choice["message"].get("content") or "").strip()
+        raw_c = choice["message"].get("content")
+        if isinstance(raw_c, list):
+            text = "".join(p.get("text", "") for p in raw_c if isinstance(p, dict) and p.get("type") == "text").strip()
+        else:
+            text = (raw_c or "").strip()
         fr = "MAX_TOKENS" if choice.get("finish_reason") == "length" else (choice.get("finish_reason") or "STOP")
     except (KeyError, IndexError, TypeError):
         raise SweepError(f"Mistral ({model}) empty response")
