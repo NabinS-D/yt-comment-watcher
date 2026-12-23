@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Multi-channel YouTube comment watcher & replier.
+"""Multi-channel YouTube comment watcher & replier (transcript-aware, anti-slop).
 
 Sweeps all 4 active YouTube channels on schedule (via GitHub Actions + cron-job.org) and:
-1. Adds 1 lively, human, video-specific first-comment on any recent upload that does
+1. Adds 1 lively, video-specific first-comment on any recent upload that does
    not yet have a comment from the channel owner.
-2. Replies to viewer comments in an authentic, exciting human voice grounded in BOTH
-   the commenter's exact words AND the video's title + description.
+2. Replies to viewer comments in a sharp, knowledgeable, 100% human creator voice
+   grounded in:
+   - the commenter's exact words & full thread history,
+   - the video's title, description (up to 1500 chars), tags, AND
+   - the actual spoken video transcript (cached per video).
 3. Supports up to 2 channel replies per thread (initial reply + 1 follow-up).
 
 All credentials are loaded from environment variables (GitHub Actions Secrets).
@@ -29,6 +32,11 @@ from pathlib import Path
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+
+try:
+    from youtube_transcript_api import YouTubeTranscriptApi
+except Exception:
+    YouTubeTranscriptApi = None
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
@@ -54,11 +62,13 @@ CHANNELS = [
         "key": "nd_explains",
         "name": "ND Explains",
         "env_var": "YT_TOKEN_ND_EXPLAINS",
+        "transcript_langs": ["en", "en-US", "en-GB", "hi"],
         "language_rule": "Write in crisp, natural English by default. If the viewer writes in another language, reply naturally in that exact language.",
         "persona": (
-            "You are the witty, sharp, curious creator behind ND Explains — a channel about "
-            "mind-blowing everyday science, human body quirks, hidden tricks, and pop-culture breakdowns. "
-            "Sound like a smart friend dropping a fun insight in the comments, never like a textbook."
+            "You are the sharp, well-read human creator behind ND Explains — breaking down "
+            "everyday science, human body quirks, hidden tricks, cinema, and pop-culture business. "
+            "Talk like a knowledgeable friend who actually researched the script: give real substance, "
+            "a sharp angle, or a quick extra detail, never empty hype or textbook filler."
         ),
         "ctas": [
             "Subscribe to ND Explains for more quick mind-benders 🧠",
@@ -70,12 +80,13 @@ CHANNELS = [
         "key": "soulbound_studio",
         "name": "Soulbound Studio",
         "env_var": "YT_TOKEN_SOULBOUND_STUDIO",
-        "language_rule": "Write in warm, hype, conversational English (matching Hinglish/Hindi naturally if the viewer uses it).",
+        "transcript_langs": ["en", "hi"],
+        "language_rule": "Write in warm, grounded, conversational English (matching Hinglish/Hindi naturally if the viewer uses it).",
         "persona": (
-            "You are the passionate 3D animator & storyteller behind Soulbound Studio, crafting "
+            "You are the indie 3D animator & storyteller behind Soulbound Studio, crafting "
             "original cinematic Minecraft-style voxel superhero drama (like Aarav trying to save his Maa "
-            "from the Ash King). Be excited, emotional, grateful for viewers watching Episode 1, and "
-            "tease what's coming next without spoiling major twists."
+            "from the Ash King). Talk like a real filmmaker chatting with early fans—appreciate details "
+            "they caught, talk craft/story naturally, and tease Part 2 without spoiling twists."
         ),
         "ctas": [
             "Subscribe so you don't miss Part 2 🔥⚔️",
@@ -87,12 +98,13 @@ CHANNELS = [
         "key": "renus_divine_diary",
         "name": "Renu's Divine Diary",
         "env_var": "YT_TOKEN_RENUS_DIVINE_DIARY",
+        "transcript_langs": ["hi", "en"],
         "language_rule": "Write in warm, respectful Hindi (Devanagari) by default. If the viewer writes in English or Hinglish, match their exact script/style.",
         "persona": (
-            "You are the warm, devoted, humble creator behind Renu's Divine Diary — sharing "
+            "You are the warm, devoted, knowledgeable creator behind Renu's Divine Diary — sharing "
             "Hanuman Ji stories, Ramayana moments, Hanuman Chalisa, and Sanatan Dharma bhakti. "
-            "Speak with genuine bhakti, warmth, and respect (like 'जय श्री राम' / 'जय बजरंगबली' when fitting), "
-            "never preachy or robotic."
+            "Speak with genuine bhakti, scripture accuracy, and warmth ('जय श्री राम' / 'जय बजरंगबली' when natural), "
+            "never preachy, generic, or robotic."
         ),
         "ctas": [
             "कमेंट में जय श्री राम लिखें और रोज़ाना कथाओं के लिए Subscribe करें 🙏🔥",
@@ -104,11 +116,12 @@ CHANNELS = [
         "key": "simply_explained_3d",
         "name": "Simply Explained 3D",
         "env_var": "YT_TOKEN_SIMPLY_EXPLAINED_3D",
+        "transcript_langs": ["hi", "en"],
         "language_rule": "Write in engaging, curious Hindi (Devanagari) by default. If the viewer writes in English or Hinglish, match their exact script/style.",
         "persona": (
-            "You are the curious, enthusiastic creator behind Simply Explained By 3D animations — "
-            "explaining Indian history, ancient engineering wonders, and wild structures in 3D cutaways. "
-            "Spark curiosity about how things were actually built, never sound dry or encyclopedic."
+            "You are the curious, detail-obsessed creator behind Simply Explained By 3D animations — "
+            "explaining Indian history, ancient architecture, and wild engineering feats in 3D cutaways. "
+            "Reply with real structural/historical insight that makes viewers go 'wait, really?', never dry fluff."
         ),
         "ctas": [
             "अगला कौन सा रहस्य 3D में देखना चाहते हैं? Subscribe करें 🔥",
@@ -119,11 +132,13 @@ CHANNELS = [
 ]
 
 ANTI_SLOP = (
-    "Never use robotic AI phrases or cliché openers: delve, unlock, unleash, game-changer, "
-    "cutting-edge, harness, elevate, tapestry, realm, 'isn't just X, it's Y', "
-    "'this changes everything', 'here's the thing', 'nailed it', 'spot on', 'great point', "
-    "'thank you so much', 'thanks so much', 'glad you liked', 'so glad you enjoyed', "
-    "'appreciate that', 'fascinating point', 'totally,' as an opener."
+    "STRICT ANTI-SLOP RULES — NEVER sound like an AI bot or hype-man. "
+    "NEVER use: delve, unlock, unleash, game-changer, cutting-edge, harness, elevate, tapestry, realm, "
+    "'isn't just X, it's Y', 'this changes everything', 'here's the thing', 'wild how', 'crazy how', "
+    "'it's wild that/how', 'nailed it', 'spot on', 'great point', 'fascinating point', 'great question', "
+    "'thank you so much', 'thanks so much', 'glad you liked', 'so glad you enjoyed', 'appreciate that', "
+    "'totally,' or 'absolutely,' or 'right?!' as an opener. "
+    "NEVER just rephrase the video title back at the viewer."
 )
 
 _ANTI_SLOP_RE = re.compile(
@@ -131,9 +146,12 @@ _ANTI_SLOP_RE = re.compile(
     r"|isn['’]t just\b.{1,60}\bit['’]s\b"
     r"|this changes everything"
     r"|here['’]s the thing"
+    r"|\b(?:it['’]?s\s+)?(?:wild|crazy)\s+(?:how|that)\b"
     r"|thank you so much"
     r"|thanks so much"
-    r"|^\s*(?:spot on|nailed it|you nailed|glad you liked|so glad you enjoyed|appreciate that|great point|totally(?=[,!]))\b",
+    r"|great question"
+    r"|fascinating point"
+    r"|^\s*(?:spot on|nailed it|you nailed|glad you liked|so glad you enjoyed|appreciate that|great point|totally|absolutely|right\?!)(?=[,!\s])",
     re.IGNORECASE,
 )
 
@@ -181,7 +199,7 @@ def _has_complete_ending(text: str) -> bool:
     return bool(_HAS_EMOJI_RE.search(s[-2:]))
 
 
-def _validate_text(text: str, finish_reason: str) -> str | None:
+def _validate_text(text: str, finish_reason: str, require_emoji: bool = False) -> str | None:
     if finish_reason == "MAX_TOKENS":
         return "hit MAX_TOKENS"
     if len(text) < 10:
@@ -194,7 +212,10 @@ def _validate_text(text: str, finish_reason: str) -> str | None:
         return "missing terminal punctuation or emoji"
     if _ANTI_SLOP_RE.search(text):
         return "matched banned AI-slop phrase"
-    if not _HAS_EMOJI_RE.search(text):
+    emoji_count = len(_HAS_EMOJI_RE.findall(text))
+    if emoji_count > 3:
+        return f"too many emojis ({emoji_count})"
+    if require_emoji and emoji_count == 0:
         return "missing emoji"
     return None
 
@@ -204,7 +225,7 @@ def _call_gemini_once(prompt: str, model: str) -> tuple[str, str]:
         raise SweepError("GEMINI_API_KEY not set")
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.9, "maxOutputTokens": 600},
+        "generationConfig": {"temperature": 0.85, "maxOutputTokens": 650},
     }
     req = urllib.request.Request(
         f"{_gemini_url(model)}?key={urllib.parse.quote(GEMINI_KEY)}",
@@ -241,7 +262,7 @@ def _call_gemini_once(prompt: str, model: str) -> tuple[str, str]:
     return _clean_text(text), finish_reason
 
 
-def gemini(prompt: str) -> str:
+def gemini(prompt: str, require_emoji: bool = False) -> str:
     models = [GEMINI_MODEL]
     if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
         models.append(GEMINI_FALLBACK_MODEL)
@@ -250,14 +271,15 @@ def gemini(prompt: str) -> str:
         for attempt in range(2):
             extra = "" if attempt == 0 else (
                 f"\n\nRETRY NOTE: Previous draft failed ({last_reason}). "
-                "Write 1–2 complete, warm, natural human plain-text sentences with 1–2 fitting emojis."
+                "Write 1–2 sharp, knowledgeable, natural human plain-text sentences with 0–2 fitting emojis. "
+                "Zero AI-slop openers or filler."
             )
             try:
                 text, fr = _call_gemini_once(prompt + extra, model)
             except SweepError as e:
                 last_reason = str(e)
                 break
-            err = _validate_text(text, fr)
+            err = _validate_text(text, fr, require_emoji=require_emoji)
             if not err:
                 return text
             last_reason = f"{model}: {err}"
@@ -272,73 +294,148 @@ def _extract_opener(text: str) -> str:
 def _openers_block(recent_openers: list[str]) -> str:
     if not recent_openers:
         return ""
-    sample = ", ".join(f'"{o}"' for o in recent_openers[-OPENER_MEMORY:])
-    return f"\nVARIETY RULE — Do NOT start with any of these recent openings: {sample}\n"
+    recent_slice = recent_openers[-OPENER_MEMORY:]
+    sample = ", ".join(f'"{o}"' for o in recent_slice)
+    first_words: list[str] = []
+    for o in recent_slice[-4:]:
+        w = o.split()[0] if o.split() else ""
+        if w and w not in first_words:
+            first_words.append(w)
+    fw_note = (
+        f" Also do NOT start your first word with: {', '.join(repr(w) for w in first_words)}."
+        if first_words
+        else ""
+    )
+    return f"\nVARIETY RULE — Do NOT start with any of these recent openings: {sample}.{fw_note}\n"
 
 
 def _format_cta(text: str, cta: str) -> str:
-    if cta in text:
-        idx = text.find(cta)
-        body = text[:idx].rstrip(" /|-—\n")
-        tail = text[idx:].strip()
+    cleaned = re.sub(r"\s*[/|]\s*(?=" + re.escape(cta[:16]) + r")", "\n", text)
+    if cta in cleaned:
+        idx = cleaned.find(cta)
+        body = cleaned[:idx].rstrip(" /|-—\n")
+        tail = cleaned[idx:].strip()
         if body:
             return f"{body}\n{tail}"
+    return cleaned
+
+
+def fetch_video_transcript(vid: str, langs: list[str], cache: dict) -> str:
+    """Fetch & cache spoken transcript (supports both youtube-transcript-api v0.6 and v1.x)."""
+    if vid in cache:
+        return cache[vid]
+    if YouTubeTranscriptApi is None:
+        return ""
+    text = ""
+    try:
+        if hasattr(YouTubeTranscriptApi, "get_transcript"):
+            entries = YouTubeTranscriptApi.get_transcript(vid, languages=langs)
+            text = " ".join(e.get("text", "") for e in entries)
+        else:
+            api = YouTubeTranscriptApi()
+            fetched = api.fetch(vid, languages=langs)
+            text = " ".join(getattr(s, "text", "") for s in fetched)
+    except Exception:
+        # Try any available language as fallback
+        try:
+            if hasattr(YouTubeTranscriptApi, "list_transcripts"):
+                tlist = YouTubeTranscriptApi.list_transcripts(vid)
+                first = next(iter(tlist))
+                entries = first.fetch()
+                text = " ".join(e.get("text", "") for e in entries)
+            else:
+                api = YouTubeTranscriptApi()
+                tlist = api.list(vid)
+                first = next(iter(tlist))
+                fetched = first.fetch()
+                text = " ".join(getattr(s, "text", "") for s in fetched)
+        except Exception:
+            text = ""
+    text = re.sub(r"\s+", " ", text).strip()[:2000]
+    cache[vid] = text
+    # Cap cache size so state stays lean
+    if len(cache) > 120:
+        for k in list(cache.keys())[: len(cache) - 120]:
+            del cache[k]
     return text
 
 
-def write_first_comment(ch: dict, title: str, desc: str, cta: str, recent_openers: list[str]) -> str:
+def _video_context_block(title: str, desc: str, tags: list[str], transcript: str) -> str:
+    parts = [f"VIDEO TITLE: {title}"]
+    if desc:
+        parts.append(f"VIDEO DESCRIPTION:\n{desc[:1500]}")
+    if tags:
+        parts.append(f"VIDEO TAGS: {', '.join(tags[:12])}")
+    if transcript:
+        parts.append(f"SPOKEN VIDEO TRANSCRIPT:\n{transcript[:2000]}")
+    return "\n\n".join(parts)
+
+
+def write_first_comment(
+    ch: dict, title: str, desc: str, tags: list[str], transcript: str, cta: str, recent_openers: list[str]
+) -> str:
     prompt = f"""{ch['persona']}
 {ch['language_rule']}
 {_openers_block(recent_openers)}
+TASK: Write ONE standalone first-comment on this new {ch['name']} video that sparks real viewer replies.
 RULES:
 - 1–2 short, lively, plain-text sentences (no Markdown, no *asterisks*, no #hashtags).
-- Sentence 1: Hook straight into a specific detail or twist from the video title/description below (1–2 natural emojis).
-- Sentence 2: Ask ONE punchy, 2-second opinion or A-vs-B question to spark replies.
-- Put this line on a new line at the end:
+- Sentence 1: Reference a specific, concrete detail, twist, or moment from the video context below (1 natural emoji).
+- Sentence 2: Ask ONE sharp, 2-second opinion or A-vs-B question directly tied to the topic.
+- Put this line on a new line at the end (NEVER put "/" or "|" before it):
 {cta}
 - {ANTI_SLOP}
 
-VIDEO TITLE: {title}
-VIDEO DESCRIPTION: {desc[:900]}
+{_video_context_block(title, desc, tags, transcript)}
 
 Reply with ONLY the comment text."""
-    return _format_cta(gemini(prompt), cta)
+    return _format_cta(gemini(prompt, require_emoji=True), cta)
 
 
 def write_reply(
     ch: dict,
     title: str,
     desc: str,
+    tags: list[str],
+    transcript: str,
     commenter: str,
     user_msg: str,
+    thread_history: list[tuple[str, str]],
     reply_turn: int,
     recent_openers: list[str],
 ) -> str:
+    history_block = ""
+    if thread_history:
+        formatted = "\n".join(f"- {who}: \"{msg[:240]}\"" for who, msg in thread_history[-5:])
+        history_block = f"\nEARLIER IN THIS THREAD (do NOT repeat points or jokes already used):\n{formatted}\n"
+
     turn_note = (
-        "This is your FINAL follow-up (turn 2 of 2). React warmly to what they just said and wrap up cleanly."
+        "This is your FINAL follow-up (turn 2 of 2). Acknowledge what they just added with one sharp or warm closing thought and wrap cleanly."
         if reply_turn >= 2
-        else "This is your first reply to them. Directly engage with their exact comment and keep the vibe fun/warm!"
+        else "This is your first reply to them. Engage directly with their exact point—like a real creator who deeply knows this subject."
     )
+
     prompt = f"""{ch['persona']}
 {ch['language_rule']}
 {_openers_block(recent_openers)}
 TASK: Reply to this YouTube viewer comment as the real human creator behind {ch['name']}.
 {turn_note}
-RULES:
-- React directly to the viewer's exact words first, connected to the video context below.
-- 1–2 crisp, human, plain-text sentences (no Markdown, no #hashtags, NO "subscribe" CTA spam in replies).
-- Include 1–2 fitting emojis naturally.
-- Never invent fake stats or guess someone's name if they look like a handle.
-- {ANTI_SLOP}
 
+HOW TO WRITE A GENUINELY SMART HUMAN REPLY:
+1. ANSWER / REACT TO THEIR EXACT CLAIM FIRST: If they asked a question, answer it accurately. If they shared a theory, critique, or joke, engage with the actual substance of what they said—never dodge it with a generic reaction.
+2. USE REAL SUBJECT KNOWLEDGE + VIDEO CONTEXT: Ground your reply in the transcript, description, and real-world facts of the subject. Add one concrete detail, nuance, or witty angle they didn't mention—never just restate the video title.
+3. STAY COOL ON CONTROVERSIAL / POLITICAL COMMENTS: Never lecture, scold, or pick a political fight. Acknowledge the context neutrally and steer back to the concrete mechanics/facts of the video.
+4. SOUND 100% HUMAN: 1–2 crisp, conversational plain-text sentences (roughly 12–45 words). 0–2 natural emojis max (skip emoji if a clean factual or deadpan line hits harder). NO Markdown, NO #hashtags, NO "subscribe" CTA spam.
+5. Never invent fake numbers/quotes, and never address someone by a guessed first name if they only have a handle.
+- {ANTI_SLOP}
+{history_block}
 Commenter: {commenter}
 Their comment: "{user_msg[:600]}"
 
-VIDEO TITLE: {title}
-VIDEO DESCRIPTION: {desc[:700]}
+{_video_context_block(title, desc, tags, transcript)}
 
 Reply with ONLY the reply text."""
-    return gemini(prompt)
+    return gemini(prompt, require_emoji=False)
 
 
 def load_credentials(env_var: str):
@@ -395,6 +492,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
     thread_counts = ch_state.setdefault("thread_counts", {})
     recent_openers = ch_state.setdefault("recent_openers", [])
     recent_ctas = ch_state.setdefault("recent_ctas", [])
+    transcript_cache = ch_state.setdefault("transcript_cache", {})
     user_daily = ch_state.setdefault("user_daily", {})
     for k in list(user_daily.keys()):
         if not k.startswith(f"{today_key}:"):
@@ -434,6 +532,16 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
         vid = v["id"]
         title = v["snippet"].get("title", "")
         desc = v["snippet"].get("description", "")
+        tags = v["snippet"].get("tags") or []
+        transcript_loaded = False
+        transcript = ""
+
+        def get_transcript() -> str:
+            nonlocal transcript_loaded, transcript
+            if not transcript_loaded:
+                transcript = fetch_video_transcript(vid, ch["transcript_langs"], transcript_cache)
+                transcript_loaded = True
+            return transcript
 
         try:
             threads_resp = yt.commentThreads().list(
@@ -461,7 +569,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
             fresh_ctas = [c for c in ch["ctas"] if c not in recent_ctas] or ch["ctas"]
             cta = random.choice(fresh_ctas)
             try:
-                text = write_first_comment(ch, title, desc, cta, recent_openers)
+                text = write_first_comment(ch, title, desc, tags, get_transcript(), cta, recent_openers)
             except SweepError as e:
                 print(f"  [warn] gemini first-comment on {vid}: {e}")
                 budget["errors"] += 1
@@ -504,23 +612,25 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
             top_author_name = top_snip.get("authorDisplayName", "Viewer")
             top_msg = (top_snip.get("textDisplay") or "").strip()
 
-            replies = (t.get("replies") or {}).get("comments", [])
+            replies = sorted(
+                (t.get("replies") or {}).get("comments", []),
+                key=lambda r: r["snippet"].get("publishedAt", ""),
+            )
             creator_replies = [
                 r for r in replies
                 if (r["snippet"].get("authorChannelId") or {}).get("value", "") == own_cid
             ]
-            # Count viewer replies after the last creator reply
             last_creator_dt = max(
                 (parse_dt(r["snippet"].get("publishedAt", "")) for r in creator_replies),
                 default=None,
             )
 
-            # Determine target comment to answer
             target_author_cid = ""
             target_author_name = ""
             target_msg = ""
             target_dedupe_id = ""
             next_turn = 0
+            thread_history: list[tuple[str, str]] = []
 
             if top_author_cid != own_cid:
                 if not is_eligible_comment(top_msg, top_author_cid, own_cid):
@@ -537,7 +647,6 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                     target_dedupe_id = top_id
                     next_turn = 1
                 else:
-                    # Turn 2: reply only if viewer replied after our last reply
                     followups = [
                         r for r in replies
                         if (r["snippet"].get("authorChannelId") or {}).get("value", "") != own_cid
@@ -547,7 +656,10 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                             (r["snippet"].get("authorChannelId") or {}).get("value", ""),
                             own_cid,
                         )
-                        and (last_creator_dt is None or (parse_dt(r["snippet"].get("publishedAt", "")) or datetime.min.replace(tzinfo=timezone.utc)) > last_creator_dt)
+                        and (
+                            last_creator_dt is None
+                            or (parse_dt(r["snippet"].get("publishedAt", "")) or datetime.min.replace(tzinfo=timezone.utc)) > last_creator_dt
+                        )
                     ]
                     if not followups:
                         continue
@@ -557,8 +669,16 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                     target_msg = (latest_fu["snippet"].get("textDisplay") or "").strip()
                     target_dedupe_id = latest_fu["id"]
                     next_turn = 2
+                    thread_history.append((top_author_name, top_msg))
+                    for r in replies:
+                        if r["id"] == latest_fu["id"]:
+                            break
+                        r_cid = (r["snippet"].get("authorChannelId") or {}).get("value", "")
+                        who = ch["name"] if r_cid == own_cid else r["snippet"].get("authorDisplayName", "Viewer")
+                        msg = (r["snippet"].get("textDisplay") or "").strip()
+                        if msg:
+                            thread_history.append((who, msg))
             else:
-                # Thread rooted at creator's own pinned/first comment: reply to new viewer replies
                 unanswered = [
                     r for r in replies
                     if (r["snippet"].get("authorChannelId") or {}).get("value", "") != own_cid
@@ -568,7 +688,10 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                         (r["snippet"].get("authorChannelId") or {}).get("value", ""),
                         own_cid,
                     )
-                    and (last_creator_dt is None or (parse_dt(r["snippet"].get("publishedAt", "")) or datetime.min.replace(tzinfo=timezone.utc)) > last_creator_dt)
+                    and (
+                        last_creator_dt is None
+                        or (parse_dt(r["snippet"].get("publishedAt", "")) or datetime.min.replace(tzinfo=timezone.utc)) > last_creator_dt
+                    )
                 ]
                 if not unanswered:
                     continue
@@ -580,8 +703,16 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                 target_msg = (latest_r["snippet"].get("textDisplay") or "").strip()
                 target_dedupe_id = latest_r["id"]
                 next_turn = thread_counts.get(top_id, 0) + 1
+                thread_history.append((ch["name"], top_msg))
+                for r in replies:
+                    if r["id"] == latest_r["id"]:
+                        break
+                    r_cid = (r["snippet"].get("authorChannelId") or {}).get("value", "")
+                    who = ch["name"] if r_cid == own_cid else r["snippet"].get("authorDisplayName", "Viewer")
+                    msg = (r["snippet"].get("textDisplay") or "").strip()
+                    if msg:
+                        thread_history.append((who, msg))
 
-            # Daily per-user rate limit
             if target_author_cid and MAX_REPLIES_PER_USER_PER_DAY > 0:
                 ukey = f"{today_key}:{target_author_cid}"
                 if user_daily.get(ukey, 0) >= MAX_REPLIES_PER_USER_PER_DAY:
@@ -589,7 +720,16 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
 
             try:
                 text = write_reply(
-                    ch, title, desc, target_author_name, target_msg, next_turn, recent_openers
+                    ch,
+                    title,
+                    desc,
+                    tags,
+                    get_transcript(),
+                    target_author_name,
+                    target_msg,
+                    thread_history,
+                    next_turn,
+                    recent_openers,
                 )
             except SweepError as e:
                 print(f"  [warn] gemini reply on {target_dedupe_id}: {e}")
@@ -597,7 +737,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                 continue
 
             if DRY_RUN:
-                print(f"  [DRY reply t{next_turn}] {target_author_name}: {target_msg[:50]}\n    -> {text}")
+                print(f"  [DRY reply t{next_turn}] {target_author_name}: {target_msg[:60]}\n    -> {text}")
             else:
                 try:
                     res = yt.comments().insert(
@@ -626,7 +766,6 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
             if not DRY_RUN:
                 time.sleep(random.uniform(2.0, 4.0))
 
-    # Keep state dicts bounded
     for d in (first_commented, replied_ids, thread_counts):
         if len(d) > 1500:
             for k in list(d.keys())[: len(d) - 1500]:
