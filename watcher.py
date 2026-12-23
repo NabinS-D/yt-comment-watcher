@@ -44,6 +44,9 @@ except Exception:
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+MISTRAL_KEY = os.environ.get("MISTRAL_API_KEY", "").strip()
+MISTRAL_MODEL = os.environ.get("MISTRAL_MODEL", "mistral-medium-latest").strip() or "mistral-medium-latest"
+MISTRAL_FALLBACK_MODEL = os.environ.get("MISTRAL_FALLBACK_MODEL", "ministral-14b-latest").strip() or "ministral-14b-latest"
 DRY_RUN = os.environ.get("DRY_RUN", "1") == "1"
 
 WINDOW_DAYS = int(os.environ.get("WINDOW_DAYS", "14") or "14")
@@ -337,6 +340,51 @@ def _call_gemini_once(prompt: str, model: str) -> tuple[str, str]:
     return _clean_text(text), finish_reason
 
 
+def _call_mistral_once(prompt: str, model: str) -> tuple[str, str]:
+    if not MISTRAL_KEY:
+        raise SweepError("MISTRAL_API_KEY not set")
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.8,
+        "max_tokens": 700,
+    }
+    req = urllib.request.Request(
+        "https://api.mistral.ai/v1/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {MISTRAL_KEY}",
+        },
+        method="POST",
+    )
+    last_err = None
+    for attempt in range(GEMINI_RETRIES):
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+                out = json.loads(resp.read().decode())
+            break
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code in (429, 500, 502, 503, 504) and attempt + 1 < GEMINI_RETRIES:
+                time.sleep(2 ** (attempt + 1) + random.uniform(0.2, 0.7))
+                continue
+            raise SweepError(f"Mistral ({model}) HTTP {e.code}")
+        except (urllib.error.URLError, TimeoutError) as e:
+            last_err = e
+            if attempt + 1 < GEMINI_RETRIES:
+                time.sleep(2 ** (attempt + 1) + random.uniform(0.2, 0.7))
+                continue
+            raise SweepError(f"Mistral ({model}) network error: {last_err}")
+    try:
+        choice = out["choices"][0]
+        text = (choice["message"].get("content") or "").strip()
+        fr = "MAX_TOKENS" if choice.get("finish_reason") == "length" else (choice.get("finish_reason") or "STOP")
+    except (KeyError, IndexError, TypeError):
+        raise SweepError(f"Mistral ({model}) empty response")
+    return _clean_text(text), fr
+
+
 def gemini(
     prompt: str,
     require_emoji: bool = False,
@@ -344,16 +392,25 @@ def gemini(
     forbid_trailing_question: bool = False,
     prior_creator_msgs: list[str] | None = None,
 ) -> str:
-    models = [GEMINI_MODEL]
-    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
-        models.append(GEMINI_FALLBACK_MODEL)
+    providers: list[tuple[str, str]] = []
+    if GEMINI_KEY:
+        providers.append(("gemini", GEMINI_MODEL))
+        if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+            providers.append(("gemini", GEMINI_FALLBACK_MODEL))
+    if MISTRAL_KEY:
+        providers.append(("mistral", MISTRAL_MODEL))
+        if MISTRAL_FALLBACK_MODEL and MISTRAL_FALLBACK_MODEL != MISTRAL_MODEL:
+            providers.append(("mistral", MISTRAL_FALLBACK_MODEL))
+    if not providers:
+        raise SweepError("Neither GEMINI_API_KEY nor MISTRAL_API_KEY is set")
+
     last_reason = "unknown"
     length_hint = (
         f"3–5 thoughtful, spoken plain-text sentences (under {max_words} words)"
         if max_words > MAX_WORDS_SHORT
         else "1–2 sharp, knowledgeable, natural human plain-text sentences"
     )
-    for model in models:
+    for provider, model in providers:
         for attempt in range(2):
             extra = "" if attempt == 0 else (
                 f"\n\nRETRY NOTE: Previous draft failed ({last_reason}). "
@@ -361,7 +418,10 @@ def gemini(
                 "Zero AI-slop openers, filler, or repeated thread phrases."
             )
             try:
-                text, fr = _call_gemini_once(prompt + extra, model)
+                if provider == "gemini":
+                    text, fr = _call_gemini_once(prompt + extra, model)
+                else:
+                    text, fr = _call_mistral_once(prompt + extra, model)
             except SweepError as e:
                 last_reason = str(e)
                 break
@@ -375,8 +435,8 @@ def gemini(
             )
             if not err:
                 return text
-            last_reason = f"{model}: {err}"
-    raise SweepError(f"Gemini failed validation: {last_reason}")
+            last_reason = f"{provider}/{model}: {err}"
+    raise SweepError(f"All LLM providers failed validation: {last_reason}")
 
 
 def _extract_opener(text: str) -> str:
