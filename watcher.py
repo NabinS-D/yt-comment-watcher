@@ -44,9 +44,9 @@ except Exception:
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
 GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-MISTRAL_KEY = os.environ.get("MISTRAL_API_KEY", "").strip()
-MISTRAL_MODEL = os.environ.get("MISTRAL_MODEL", "mistral-medium-latest").strip() or "mistral-medium-latest"
-MISTRAL_FALLBACK_MODEL = os.environ.get("MISTRAL_FALLBACK_MODEL", "ministral-14b-latest").strip() or "ministral-14b-latest"
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+GROQ_FALLBACK_MODEL = os.environ.get("GROQ_FALLBACK_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b"
 DRY_RUN = os.environ.get("DRY_RUN", "1") == "1"
 
 WINDOW_DAYS = int(os.environ.get("WINDOW_DAYS", "14") or "14")
@@ -207,7 +207,7 @@ def _gemini_url(model: str) -> str:
 
 
 def _clean_text(raw: str) -> str:
-    text = raw.strip()
+    text = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL | re.IGNORECASE).strip()
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
         text = text[1:-1].strip()
     text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
@@ -340,9 +340,9 @@ def _call_gemini_once(prompt: str, model: str) -> tuple[str, str]:
     return _clean_text(text), finish_reason
 
 
-def _call_mistral_once(prompt: str, model: str) -> tuple[str, str]:
-    if not MISTRAL_KEY:
-        raise SweepError("MISTRAL_API_KEY not set")
+def _call_groq_once(prompt: str, model: str) -> tuple[str, str]:
+    if not GROQ_KEY:
+        raise SweepError("GROQ_API_KEY not set")
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -350,11 +350,11 @@ def _call_mistral_once(prompt: str, model: str) -> tuple[str, str]:
         "max_tokens": 2000,
     }
     req = urllib.request.Request(
-        "https://api.mistral.ai/v1/chat/completions",
+        "https://api.groq.com/openai/v1/chat/completions",
         data=json.dumps(body).encode(),
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {MISTRAL_KEY}",
+            "Authorization": f"Bearer {GROQ_KEY}",
         },
         method="POST",
     )
@@ -369,13 +369,13 @@ def _call_mistral_once(prompt: str, model: str) -> tuple[str, str]:
             if e.code in (429, 500, 502, 503, 504) and attempt + 1 < GEMINI_RETRIES:
                 time.sleep(2 ** (attempt + 1) + random.uniform(0.2, 0.7))
                 continue
-            raise SweepError(f"Mistral ({model}) HTTP {e.code}")
+            raise SweepError(f"Groq ({model}) HTTP {e.code}")
         except (urllib.error.URLError, TimeoutError) as e:
             last_err = e
             if attempt + 1 < GEMINI_RETRIES:
                 time.sleep(2 ** (attempt + 1) + random.uniform(0.2, 0.7))
                 continue
-            raise SweepError(f"Mistral ({model}) network error: {last_err}")
+            raise SweepError(f"Groq ({model}) network error: {last_err}")
     try:
         choice = out["choices"][0]
         raw_c = choice["message"].get("content")
@@ -385,7 +385,7 @@ def _call_mistral_once(prompt: str, model: str) -> tuple[str, str]:
             text = (raw_c or "").strip()
         fr = "MAX_TOKENS" if choice.get("finish_reason") == "length" else (choice.get("finish_reason") or "STOP")
     except (KeyError, IndexError, TypeError):
-        raise SweepError(f"Mistral ({model}) empty response")
+        raise SweepError(f"Groq ({model}) empty response")
     return _clean_text(text), fr
 
 
@@ -401,12 +401,12 @@ def gemini(
         providers.append(("gemini", GEMINI_MODEL))
         if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
             providers.append(("gemini", GEMINI_FALLBACK_MODEL))
-    if MISTRAL_KEY:
-        providers.append(("mistral", MISTRAL_MODEL))
-        if MISTRAL_FALLBACK_MODEL and MISTRAL_FALLBACK_MODEL != MISTRAL_MODEL:
-            providers.append(("mistral", MISTRAL_FALLBACK_MODEL))
+    if GROQ_KEY:
+        providers.append(("groq", GROQ_MODEL))
+        if GROQ_FALLBACK_MODEL and GROQ_FALLBACK_MODEL != GROQ_MODEL:
+            providers.append(("groq", GROQ_FALLBACK_MODEL))
     if not providers:
-        raise SweepError("Neither GEMINI_API_KEY nor MISTRAL_API_KEY is set")
+        raise SweepError("Neither GEMINI_API_KEY nor GROQ_API_KEY is set")
 
     last_reason = "unknown"
     length_hint = (
@@ -425,7 +425,7 @@ def gemini(
                 if provider == "gemini":
                     text, fr = _call_gemini_once(prompt + extra, model)
                 else:
-                    text, fr = _call_mistral_once(prompt + extra, model)
+                    text, fr = _call_groq_once(prompt + extra, model)
             except SweepError as e:
                 last_reason = str(e)
                 break
