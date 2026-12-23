@@ -50,10 +50,11 @@ GROQ_FALLBACK_MODEL = os.environ.get("GROQ_FALLBACK_MODEL", "qwen/qwen3.8-27b").
 DRY_RUN = os.environ.get("DRY_RUN", "1") == "1"
 
 WINDOW_DAYS = int(os.environ.get("WINDOW_DAYS", "14") or "14")
-VIDEOS_PER_CHANNEL = int(os.environ.get("VIDEOS_PER_CHANNEL", "8") or "8")
+VIDEOS_PER_CHANNEL = int(os.environ.get("VIDEOS_PER_CHANNEL", "15") or "15")
 MAX_FIRST_COMMENTS_TOTAL = int(os.environ.get("MAX_FIRST_COMMENTS", "4") or "4")
 MAX_REPLIES_TOTAL = int(os.environ.get("MAX_REPLIES", "12") or "12")
 MAX_REPLIES_PER_THREAD = int(os.environ.get("MAX_REPLIES_PER_THREAD", "4") or "4")
+MAX_TOTAL_REPLIES_PER_THREAD = int(os.environ.get("MAX_TOTAL_REPLIES_PER_THREAD", "10") or "10")
 MAX_REPLIES_PER_USER_PER_DAY = int(os.environ.get("MAX_REPLIES_PER_USER_PER_DAY", "5") or "5")
 MIN_COMMENT_AGE_SECONDS = int(os.environ.get("MIN_COMMENT_AGE_SECONDS", "180") or "180")
 MAX_WORDS_SHORT = 65
@@ -705,6 +706,14 @@ def _is_crosstalk(msg: str, own_handle: str) -> bool:
     return m.group(1).lower() != own_handle.lower()
 
 
+def _mentions_own_handle(msg: str, own_handle: str) -> bool:
+    """Return True when a thread reply explicitly tags our own channel @handle."""
+    m = _LEADING_MENTION_RE.match(msg or "")
+    if not m or not own_handle:
+        return False
+    return m.group(1).lower() == own_handle.lower()
+
+
 def _is_too_fresh(published_at: str, now_utc: datetime) -> bool:
     """Skip comments posted less than MIN_COMMENT_AGE_SECONDS ago to avoid instant-bot timing."""
     if MIN_COMMENT_AGE_SECONDS <= 0:
@@ -724,6 +733,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
     first_commented = ch_state.setdefault("first_commented", {})
     replied_ids = ch_state.setdefault("replied_ids", {})
     thread_counts = ch_state.setdefault("thread_counts", {})
+    thread_user_counts = ch_state.setdefault("thread_user_counts", {})
     recent_openers = ch_state.setdefault("recent_openers", [])
     recent_ctas = ch_state.setdefault("recent_ctas", [])
     transcript_cache = ch_state.setdefault("transcript_cache", {})
@@ -908,11 +918,34 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
             next_turn = 0
             thread_history: list[tuple[str, str]] = []
 
+            effective_count = max(len(creator_replies), thread_counts.get(top_id, 0))
+            if effective_count >= MAX_TOTAL_REPLIES_PER_THREAD:
+                continue
+            over_base_cap = effective_count >= MAX_REPLIES_PER_THREAD
+
+            def _eligible_followup(r: dict) -> bool:
+                r_cid = (r["snippet"].get("authorChannelId") or {}).get("value", "")
+                r_txt = r["snippet"].get("textDisplay", "")
+                if r_cid == own_cid or r["id"] in replied_ids:
+                    return False
+                if not is_eligible_comment(r_txt, r_cid, own_cid):
+                    return False
+                if _is_crosstalk(r_txt, own_handle):
+                    return False
+                if last_creator_dt is not None:
+                    r_dt = parse_dt(r["snippet"].get("publishedAt", "")) or datetime.min.replace(tzinfo=timezone.utc)
+                    if r_dt <= last_creator_dt:
+                        return False
+                user_turns = thread_user_counts.get(f"{top_id}:{r_cid}", 0) if r_cid else 0
+                if user_turns >= MAX_REPLIES_PER_THREAD:
+                    return False
+                # Past the base thread cap (4), only jump in when a viewer explicitly tags our @handle
+                if over_base_cap and not _mentions_own_handle(r_txt, own_handle):
+                    return False
+                return True
+
             if top_author_cid != own_cid:
                 if not is_eligible_comment(top_msg, top_author_cid, own_cid):
-                    continue
-                effective_count = max(len(creator_replies), thread_counts.get(top_id, 0))
-                if effective_count >= MAX_REPLIES_PER_THREAD:
                     continue
                 if effective_count == 0:
                     if top_id in replied_ids:
@@ -924,21 +957,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                     target_published_at = top_snip.get("publishedAt", "")
                     next_turn = 1
                 else:
-                    followups = [
-                        r for r in replies
-                        if (r["snippet"].get("authorChannelId") or {}).get("value", "") != own_cid
-                        and r["id"] not in replied_ids
-                        and is_eligible_comment(
-                            r["snippet"].get("textDisplay", ""),
-                            (r["snippet"].get("authorChannelId") or {}).get("value", ""),
-                            own_cid,
-                        )
-                        and not _is_crosstalk(r["snippet"].get("textDisplay", ""), own_handle)
-                        and (
-                            last_creator_dt is None
-                            or (parse_dt(r["snippet"].get("publishedAt", "")) or datetime.min.replace(tzinfo=timezone.utc)) > last_creator_dt
-                        )
-                    ]
+                    followups = [r for r in replies if _eligible_followup(r)]
                     if not followups:
                         continue
                     latest_fu = followups[-1]
@@ -947,7 +966,8 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                     target_msg = (latest_fu["snippet"].get("textDisplay") or "").strip()
                     target_dedupe_id = latest_fu["id"]
                     target_published_at = latest_fu["snippet"].get("publishedAt", "")
-                    next_turn = effective_count + 1
+                    prior_user_turns = thread_user_counts.get(f"{top_id}:{target_author_cid}", 0) if target_author_cid else 0
+                    next_turn = (prior_user_turns + 1) if over_base_cap else (effective_count + 1)
                     thread_history.append((top_author_name, top_msg))
                     for r in replies:
                         if r["id"] == latest_fu["id"]:
@@ -958,24 +978,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                         if msg:
                             thread_history.append((who, msg))
             else:
-                effective_count = max(len(creator_replies), thread_counts.get(top_id, 0))
-                if effective_count >= MAX_REPLIES_PER_THREAD:
-                    continue
-                unanswered = [
-                    r for r in replies
-                    if (r["snippet"].get("authorChannelId") or {}).get("value", "") != own_cid
-                    and r["id"] not in replied_ids
-                    and is_eligible_comment(
-                        r["snippet"].get("textDisplay", ""),
-                        (r["snippet"].get("authorChannelId") or {}).get("value", ""),
-                        own_cid,
-                    )
-                    and not _is_crosstalk(r["snippet"].get("textDisplay", ""), own_handle)
-                    and (
-                        last_creator_dt is None
-                        or (parse_dt(r["snippet"].get("publishedAt", "")) or datetime.min.replace(tzinfo=timezone.utc)) > last_creator_dt
-                    )
-                ]
+                unanswered = [r for r in replies if _eligible_followup(r)]
                 if not unanswered:
                     continue
                 latest_r = unanswered[-1]
@@ -984,7 +987,8 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                 target_msg = (latest_r["snippet"].get("textDisplay") or "").strip()
                 target_dedupe_id = latest_r["id"]
                 target_published_at = latest_r["snippet"].get("publishedAt", "")
-                next_turn = effective_count + 1
+                prior_user_turns = thread_user_counts.get(f"{top_id}:{target_author_cid}", 0) if target_author_cid else 0
+                next_turn = (prior_user_turns + 1) if over_base_cap else (effective_count + 1)
                 thread_history.append((ch["name"], top_msg))
                 for r in replies:
                     if r["id"] == latest_r["id"]:
@@ -1035,8 +1039,10 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
                         },
                     ).execute()
                     replied_ids[target_dedupe_id] = res.get("id", "posted")
-                    thread_counts[top_id] = next_turn
+                    thread_counts[top_id] = effective_count + 1
                     if target_author_cid:
+                        t_ukey = f"{top_id}:{target_author_cid}"
+                        thread_user_counts[t_ukey] = thread_user_counts.get(t_ukey, 0) + 1
                         ukey = f"{today_key}:{target_author_cid}"
                         user_daily[ukey] = user_daily.get(ukey, 0) + 1
                     log_activity(
@@ -1066,7 +1072,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict) -> None:
             if not DRY_RUN:
                 time.sleep(random.uniform(2.0, 4.0))
 
-    for d in (first_commented, replied_ids, thread_counts):
+    for d in (first_commented, replied_ids, thread_counts, thread_user_counts):
         if len(d) > 1500:
             for k in list(d.keys())[: len(d) - 1500]:
                 del d[k]
