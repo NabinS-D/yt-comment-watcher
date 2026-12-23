@@ -354,7 +354,9 @@ def _call_groq_once(prompt: str, model: str) -> tuple[str, str]:
         data=json.dumps(body).encode(),
         headers={
             "Content-Type": "application/json",
+            "Accept": "application/json",
             "Authorization": f"Bearer {GROQ_KEY}",
+            "User-Agent": "curl/8.7.1",
         },
         method="POST",
     )
