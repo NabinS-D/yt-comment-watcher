@@ -46,6 +46,7 @@ _FLATTERY = re.compile(
     re.I,
 )
 _ARGUING = re.compile(
+    r"\b(change|changed|changes|changing) your (mind|view|opinion|take)\b|\b(convince|convinced|persuade|sway) you\b|\bdo you (still|now) (think|believe|feel)\b|\bsee it our way\b|"
     r"^\W*(not quite|not really|not exactly|actually|wrong|incorrect|no[,.—–-]|well[,]? actually|to be fair[,]? you)\b"
     r"|\byou(['’]re| are) (wrong|missing|mistaken|confus)|\b(that|this|which)?\s*(misses|ignores|overlooks) (how|the|that|what)\b|\byou (clearly|obviously) (did|have|don)"
     r"|\b(calling|comparing|reducing|saying|putting) .{3,70}\b(misses|ignores|is (wrong|unfair|lazy|silly))",
@@ -262,7 +263,7 @@ Refuse a draft if ONE of these is true:
 - they criticised us and it walks around that
 - it is stiff or empty: it only agrees, or says nothing a fan of the topic would care about (fine only for very short comments)
 - it talks past the comment, or would fit under a hundred other comments
-- it corrects, lectures or talks down to somebody about their own taste
+- it corrects, lectures or talks down to somebody about their own taste, or tries to win them over to our opinion
 - it flatters, begs, or repeats their sentence back to them
 - it claims personal experiences (editing, filming, watching, meeting people)
 - it sounds like an essay, an advert or a customer service desk

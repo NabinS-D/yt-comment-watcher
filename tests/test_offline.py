@@ -69,6 +69,7 @@ s, *_ = run([mine, thread("a", "U1", "@v", "Nolan", 300, [rep("r1", OWN, "@me", 
 check("no second question in a row", s == [("a", "Good one, still hurts my head.")])
 s, *_ = run([thread("a", "U1", "@v", "hi", 1)], lambda p: {"drafts": ["It made $1.8 billion.\nWould you watch it twice?\nMore film stories here if you subscribe."]})
 check("first comment works", s and s[0][0] == "first")
+check("never tries to change their mind", "argues" in (brain.problems("Our point was he is the first megastar. Does that change your view on the gamble?", known="", comment="I don't buy this at all") or ""))
 check("Hinglish does not get Devanagari", brain.problems("हाँ भाई", known="", comment="bhai sach hai kya") is not None and brain.problems("haan bhai sach hai", known="", comment="bhai sach hai kya") is None)
 import importlib, io, urllib.error
 w = importlib.reload(w); calls, limit = [], ["gemini-3.6-flash"]
