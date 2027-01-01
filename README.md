@@ -1,26 +1,32 @@
-# YouTube Comment Watcher (Multi-Channel)
+# YouTube Comment Watcher
 
-Automated comment watcher & replier for 4 YouTube channels using **YouTube Data API v3** + **Gemini**. Designed to run safely on a **public** GitHub repository via `cron-job.org` or manual `workflow_dispatch` — zero tokens, emails, or runtime state are committed to git.
+Answers comments on 4 channels like a friendly person who knows the topic. Runs on GitHub Actions, started by cron-job.org. **This repo is public: no tokens, no private data.**
 
-## What It Does
-- Posts **1 authentic, debate-sparking first comment** on any new video/Short that doesn't already have a creator comment.
-- Replies to **real viewer comments** (up to **2 creator replies per thread**) grounded in the video title, description, and the commenter's exact words.
-- Matches the commenter's language automatically (English, Hindi/Devanagari, Hinglish, etc.) and uses a unique creator voice per channel.
-- Skips spam links and enforces anti-slop filters, emoji checks, and opener variety.
+| File | Job |
+|---|---|
+| `brain.py` | Understands a comment, writes 3 drafts, throws out bad ones, picks the best or stays silent. **Change the voice here** |
+| `watcher.py` | Talks to YouTube: finds comments, posts, remembers |
+| `preview.py` | Shows old and new answers next to each other. Posts nothing |
+| `tests/test_offline.py` | Checks everything without internet. Run it after every change |
+| `logs/needs_you.csv` | Comments a real person should answer |
+| `logs/voice_examples.json` | Replies Nabin edited on YouTube. The script learns from them by itself |
 
-## GitHub Secrets Required
-Under **Settings → Secrets and variables → Actions → Secrets**:
-- `YT_TOKEN_ND_EXPLAINS` — base64-encoded OAuth token pickle
-- `YT_TOKEN_SOULBOUND_STUDIO` — base64-encoded OAuth token pickle
-- `YT_TOKEN_RENUS_DIVINE_DIARY` — base64-encoded OAuth token pickle
-- `YT_TOKEN_SIMPLY_EXPLAINED_3D` — base64-encoded OAuth token pickle
-- `GEMINI_API_KEY` — Gemini API key
+## How an answer is made
+1. **Read**: the comment, the thread, the whole video with times ("2:13" is understood). What do they mean, how do they feel, did we really say what they claim?
+2. **Decide**: answer, stay silent, or leave it for Nabin.
+3. **Write** 3 different drafts in their language and mood, about as long as their comment.
+4. **Hard rules** refuse: numbers that are not in the video, invented stories about us, arguing about taste, flattery, AI words, long dashes, two questions, a second question in a row.
+5. **Second look** by another model. Nothing good enough means nothing is posted. After 3 tries it goes to `needs_you.csv`.
 
-## Repository Variables (Optional)
-Under **Settings → Secrets and variables → Actions → Variables**:
-- `DRY_RUN` — `1` (preview only, default) or `0` (post live)
-- `GEMINI_MODEL` — defaults to `gemini-3.5-flash-lite`
-- `GEMINI_FALLBACK_MODEL` — defaults to `gemini-2.5-flash`
+## Fixed limits
+- Invitation to subscribe: only happy or curious viewers, once per viewer, never twice in a row under one video.
+- At most 3 answers per thread, 4 per viewer and day, 6 to 40 minutes after the comment.
+- "Are you a bot?" is never answered by the script. Nabin answers that himself, honestly.
+- Our own channels never answer each other.
 
-## Recommended Schedule
-Trigger via `cron-job.org` every **30 minutes** (`*/30 * * * *`) to stay comfortably under YouTube's 10,000 units/day Data API quota.
+## Teach it your voice
+Edit any bot reply on YouTube in your own words. At the next run the edit becomes an example for that channel (the last 12 count).
+
+## Settings (GitHub > Settings > Secrets and variables > Actions)
+Secrets: `YT_TOKEN_ND_EXPLAINS`, `YT_TOKEN_SOULBOUND_STUDIO`, `YT_TOKEN_RENUS_DIVINE_DIARY`, `YT_TOKEN_SIMPLY_EXPLAINED_3D`, `GEMINI_API_KEY`, optional `GROQ_API_KEY`.
+Variables, all optional: `DRY_RUN` (1 = only show, 0 = post), `GEMINI_MODEL` (writes, default `gemini-3.6-flash`), `GEMINI_FALLBACK_MODEL` (second look, default `gemini-3.5-flash-lite`).

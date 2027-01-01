@@ -7,6 +7,10 @@ on:
         description: 'Dry run only (1 = preview, 0 = post live)'
         required: false
         default: ''
+      preview:
+        description: '1 = answer the last real comments again and only show them, nothing is posted'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -18,7 +22,7 @@ concurrency:
 jobs:
   sweep:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -48,10 +52,12 @@ jobs:
           YT_TOKEN_SIMPLY_EXPLAINED_3D: ${{ secrets.YT_TOKEN_SIMPLY_EXPLAINED_3D }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
-          GEMINI_FALLBACK_MODEL: ${{ vars.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.6-flash' }}
+          GEMINI_FALLBACK_MODEL: ${{ vars.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite' }}
           DRY_RUN: ${{ inputs.dry_run || vars.DRY_RUN || '1' }}
-        run: python watcher.py
+          PREVIEW: ${{ inputs.preview }}
+        run: |
+          if [ "$PREVIEW" = "1" ]; then python preview.py; else python watcher.py; fi
 
       - name: Save watcher state
         if: always()
@@ -61,12 +67,12 @@ jobs:
           key: yt-watcher-state-${{ github.run_id }}
 
       - name: Commit activity log (if updated)
-        if: always()
+        if: always() && github.ref == 'refs/heads/main'
         run: |
           if [ -n "$(git status --porcelain logs/)" ]; then
             git config user.name "yt-comment-watcher[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add logs/activity_log.csv logs/activity_log.jsonl
+            git add logs/
             git commit -m "Log YouTube comment activity [skip ci]"
             git pull --rebase --autostash origin main || true
             git push origin HEAD:main
