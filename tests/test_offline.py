@@ -84,6 +84,13 @@ limit.append("gemini-3.8-flash")
 try: w.ask("x"); late = False
 except w.Later: late = True
 check("no requests left: waits, the light model never writes", late and "gemini-3.5-flash-lite" not in calls)
+w.GROQ_KEY, groq = "g", []
+def both(req, timeout=0):
+    if "groq" not in req.full_url: return fake(req, timeout)
+    groq.append(json.loads(req.data)["model"])
+    return type("X", (), {"__enter__": lambda s: s, "__exit__": lambda *a: None, "read": lambda s: json.dumps({"choices": [{"message": {"content": json.dumps({"a": 1})}}]}).encode()})()
+w.urllib.request.urlopen = both
+w.ask("x"); check("Groq is the third writer", groq == [w.GROQ_MODEL])
 w.ask("x", strict=True); check("the light model only checks", calls[-1] == "gemini-3.5-flash-lite")
 s, _, _, _, _, d = run([mine, thread("a", "U1", "@v", "2:13 which actor was she talking about? Nothing to do with the freeze.", 60)], say("We just included it to show something."))
 check("a possible mistake goes to Nabin, no excuses", not s and "wrong" in (d / "n.csv").read_text())

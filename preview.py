@@ -1,11 +1,14 @@
 """Answers the last real comments again and shows old and new next to each other. Posts nothing, saves nothing.
-On GitHub: Actions > YouTube Comment Watcher > Run workflow > preview = 1"""
+On GitHub: Actions > YouTube Comment Watcher > Run workflow > preview = 1
+preview = groq: only Groq writes, so the free Gemini writing limit is not touched"""
 import json, os, sys
 import brain, watcher as w
 
 N = int(os.environ.get("PREVIEW_COUNT", "4") or "4")
 rows = [json.loads(x) for x in w.ACTIVITY_JSONL.read_text(encoding="utf-8").splitlines() if x.strip()]
 rows = [r for r in rows if r["action"] == "reply" and r["turn"] == 1][-N:]
+if os.environ.get("PREVIEW", "").lower() == "groq":
+    w._RESTING.update({w.GEMINI_MODEL: "off for this test", w.GEMINI_SECOND_MODEL: "off for this test"})
 by_name, yts, cache, recent, voice, bad = {c["name"]: c for c in w.CHANNELS}, {}, {}, [], w.load_voice(), 0
 for r in rows:
     ch, vid = by_name.get(r["channel"]), r["video_id"]

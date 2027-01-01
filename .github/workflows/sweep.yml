@@ -8,7 +8,7 @@ on:
         required: false
         default: ''
       preview:
-        description: '1 = answer the last real comments again and only show them, nothing is posted'
+        description: '1 = answer the last real comments again and only show them, nothing is posted. groq = the same, written by Groq'
         required: false
         default: ''
 
@@ -58,7 +58,7 @@ jobs:
           PREVIEW: ${{ inputs.preview }}
           PYTHONUNBUFFERED: "1"
         run: |
-          if [ "$PREVIEW" = "1" ]; then python preview.py; else python watcher.py; fi
+          if [ -n "$PREVIEW" ]; then python preview.py; else python watcher.py; fi
 
       - name: Save watcher state
         if: always()

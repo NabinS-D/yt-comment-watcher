@@ -40,7 +40,8 @@ try:
 except Exception:
     YouTubeTranscriptApi = None
 
-# Two strong models write, each has its own free daily limit. The light one only checks: its own answers were too weak.
+# These write, in this order, each with its own free limit: GEMINI_MODEL, GEMINI_SECOND_MODEL, GROQ_MODEL.
+# The light one only checks: its own answers were too weak.
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.6-flash"
 GEMINI_SECOND_MODEL = os.environ.get("GEMINI_SECOND_MODEL", "").strip() or "gemini-3.8-flash"
 GEMINI_CHECK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip() or "gemini-3.5-flash-lite"
@@ -143,7 +144,7 @@ class SweepError(Exception):
 
 
 class Later(Exception):
-    """Both writing models are out of free requests. Comments wait, nothing weak is posted"""
+    """All writing models are out of free requests. Comments wait, nothing weak is posted"""
 
 
 def _gemini_url(model: str) -> str:
@@ -201,9 +202,11 @@ def _call_groq_once(prompt: str, model: str, strict: bool) -> str:
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.1 if strict else 0.9,
-        "max_tokens": 4000,
+        "max_tokens": 2500,   # counts against the free limit per minute, so not more than needed
         "response_format": {"type": "json_object"},
     }
+    if "gpt-oss" in model:
+        body["reasoning_effort"] = "low"
     req = urllib.request.Request(
         "https://api.groq.com/openai/v1/chat/completions",
         data=json.dumps(body).encode(),
@@ -233,9 +236,10 @@ def ask(prompt: str, strict: bool = False) -> str:
     writers = [(_call_gemini_once, m) for m in dict.fromkeys([GEMINI_MODEL, GEMINI_SECOND_MODEL]) if GEMINI_KEY]
     checkers = [(_call_gemini_once, GEMINI_CHECK_MODEL)] if GEMINI_KEY else []
     groq = [(_call_groq_once, m) for m in dict.fromkeys([GROQ_MODEL, GROQ_FALLBACK_MODEL]) if GROQ_KEY]
+    chain = checkers + groq + writers if strict else writers + groq[:1]
+    writers = writers + groq[:1]
     if not writers:
-        raise SweepError("GEMINI_API_KEY is not set")
-    chain = checkers + groq + writers if strict else writers
+        raise SweepError("Neither GEMINI_API_KEY nor GROQ_API_KEY is set")
     last = ""
     for call, model in chain:
         if model in _RESTING:

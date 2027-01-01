@@ -30,6 +30,6 @@ Edit any bot reply on YouTube in your own words. At the next run the edit become
 
 ## Settings (GitHub > Settings > Secrets and variables > Actions)
 Secrets: `YT_TOKEN_ND_EXPLAINS`, `YT_TOKEN_SOULBOUND_STUDIO`, `YT_TOKEN_RENUS_DIVINE_DIARY`, `YT_TOKEN_SIMPLY_EXPLAINED_3D`, `GEMINI_API_KEY`, optional `GROQ_API_KEY`.
-Variables, all optional: `DRY_RUN` (1 = only show, 0 = post), `GEMINI_MODEL` and `GEMINI_SECOND_MODEL` (write, default `gemini-3.6-flash` and `gemini-3.8-flash`), `GEMINI_FALLBACK_MODEL` (only checks, default `gemini-3.5-flash-lite`).
+Variables, all optional: `DRY_RUN` (1 = only show, 0 = post), `GEMINI_MODEL` and `GEMINI_SECOND_MODEL` (write, default `gemini-3.6-flash` and `gemini-3.8-flash`), `GROQ_MODEL` (third writer, default `openai/gpt-oss-120b`), `GEMINI_FALLBACK_MODEL` (only checks, default `gemini-3.5-flash-lite`).
 
-Free keys have a daily limit per model. When both writing models are used up, comments wait for the next run after the reset (midnight Pacific time, 1:45 PM in Nepal in winter). Every preview uses the same limit, so do not run it often.
+Free keys have a daily limit per model. When all three writing models are used up, comments wait for the next run after the reset (midnight Pacific time, 1:45 PM in Nepal in winter). Every preview uses the same limit, so do not run it often. `preview = groq` tests only Groq and leaves the Gemini writing limit alone.
