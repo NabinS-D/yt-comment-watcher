@@ -61,8 +61,9 @@ MAX_WAIT_MINUTES = int(os.environ.get("MAX_WAIT_MINUTES", "40") or "40")
 MAX_TRIES_PER_COMMENT = 3
 TRANSCRIPT_RETRY_HOURS = 6
 OPENER_MEMORY = 8
-GEMINI_RETRIES = 3
-REQUEST_TIMEOUT = 60
+REQUEST_TIMEOUT = 45
+MAX_RUN_SECONDS = 10 * 60             # no new answers after this, the rest waits for the next run
+_START = time.time()
 
 STATE_DIR = Path(__file__).parent / "state"
 STATE_FILE = STATE_DIR / "yt_watcher_state.json"
@@ -143,45 +144,48 @@ def _gemini_url(model: str) -> str:
     return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 
+_RESTING: dict[str, str] = {}   # models that are out of quota or not answering, left alone for the rest of this run
+
+
+def _post(name: str, req: urllib.request.Request, model: str) -> dict:
+    """One request. Busy: one more try. Out of quota or too slow: this model rests for the whole run, so nobody waits for it again"""
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            info = e.read().decode("utf-8", "replace")
+            if e.code == 429:
+                _RESTING[model] = "daily limit reached" if "PerDay" in info else "limit reached"
+                raise SweepError(f"{name} {model}: {_RESTING[model]}")
+            if e.code in (500, 502, 503, 504) and attempt == 0:
+                time.sleep(4)
+                continue
+            if e.code in (500, 502, 503, 504):
+                _RESTING[model] = f"busy (HTTP {e.code})"
+            raise SweepError(f"{name} {model}: HTTP {e.code}")
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            _RESTING[model] = "no answer in time"
+            raise SweepError(f"{name} {model}: {type(e).__name__}")
+    raise SweepError(f"{name} {model}: no answer")
+
+
 def _call_gemini_once(prompt: str, model: str, strict: bool) -> str:
-    if not GEMINI_KEY:
-        raise SweepError("GEMINI_API_KEY not set")
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.1 if strict else 0.95, "maxOutputTokens": 8000, "responseMimeType": "application/json"},
-    }
+    cfg = {"temperature": 0.1 if strict else 0.95, "maxOutputTokens": 8000, "responseMimeType": "application/json"}
+    if model.startswith("gemini-3"):
+        cfg["thinkingConfig"] = {"thinkingLevel": "low"}
     req = urllib.request.Request(
         f"{_gemini_url(model)}?key={urllib.parse.quote(GEMINI_KEY)}",
-        data=json.dumps(body).encode(),
+        data=json.dumps({"contents": [{"parts": [{"text": prompt}]}], "generationConfig": cfg}).encode(),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    last_err = None
-    for attempt in range(GEMINI_RETRIES):
-        try:
-            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
-                out = json.loads(resp.read().decode())
-            break
-        except urllib.error.HTTPError as e:
-            last_err = e
-            if e.code in (429, 500, 502, 503, 504) and attempt + 1 < GEMINI_RETRIES:
-                time.sleep(2 ** (attempt + 1) + random.uniform(0.2, 0.7))
-                continue
-            raise SweepError(f"Gemini ({model}) HTTP {e.code}")
-        except (urllib.error.URLError, TimeoutError) as e:
-            last_err = e
-            if attempt + 1 < GEMINI_RETRIES:
-                time.sleep(2 ** (attempt + 1) + random.uniform(0.2, 0.7))
-                continue
-            raise SweepError(f"Gemini ({model}) network error: {last_err}")
-
+    out = _post("Gemini", req, model)
     try:
-        cand = out["candidates"][0]
-        parts = cand["content"]["parts"]
-        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
+        parts = out["candidates"][0]["content"]["parts"]
+        return "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
     except (KeyError, IndexError, TypeError):
-        raise SweepError(f"Gemini ({model}) empty response")
-    return text
+        raise SweepError(f"Gemini {model}: empty answer")
 
 
 def _call_groq_once(prompt: str, model: str, strict: bool) -> str:
@@ -205,24 +209,7 @@ def _call_groq_once(prompt: str, model: str, strict: bool) -> str:
         },
         method="POST",
     )
-    last_err = None
-    for attempt in range(GEMINI_RETRIES):
-        try:
-            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
-                out = json.loads(resp.read().decode())
-            break
-        except urllib.error.HTTPError as e:
-            last_err = e
-            if e.code in (429, 500, 502, 503, 504) and attempt + 1 < GEMINI_RETRIES:
-                time.sleep(2 ** (attempt + 1) + random.uniform(0.2, 0.7))
-                continue
-            raise SweepError(f"Groq ({model}) HTTP {e.code}")
-        except (urllib.error.URLError, TimeoutError) as e:
-            last_err = e
-            if attempt + 1 < GEMINI_RETRIES:
-                time.sleep(2 ** (attempt + 1) + random.uniform(0.2, 0.7))
-                continue
-            raise SweepError(f"Groq ({model}) network error: {last_err}")
+    out = _post("Groq", req, model)
     try:
         choice = out["choices"][0]
         raw_c = choice["message"].get("content")
@@ -243,12 +230,18 @@ def ask(prompt: str, strict: bool = False) -> str:
         raise SweepError("Neither GEMINI_API_KEY nor GROQ_API_KEY is set")
     last = ""
     for call, model in chain:
+        if model in _RESTING:
+            last = f"{model}: {_RESTING[model]}"
+            continue
+        t0 = time.time()
         try:
             text = call(prompt, model, strict)
             brain._json(text)
+            print(f"  [{'check' if strict else 'write'}] {model} {time.time() - t0:.0f}s", flush=True)
             return text
         except (SweepError, ValueError) as e:
-            last = f"{model}: {e}"
+            last = str(e)
+            print(f"  [{'check' if strict else 'write'}] {last} after {time.time() - t0:.0f}s, next model", flush=True)
     raise SweepError(f"no model gave a usable answer ({last})")
 
 
@@ -666,7 +659,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict, posted: dict, voice: dict
         reverse=True,
     )
     for t in all_threads:
-        if budget["replies"] >= MAX_REPLIES_TOTAL:
+        if budget["replies"] >= MAX_REPLIES_TOTAL or time.time() - _START > MAX_RUN_SECONDS:
             break
         vid = t["snippet"].get("videoId", "")
         v_obj = video_meta.get(vid)

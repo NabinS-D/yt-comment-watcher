@@ -56,6 +56,7 @@ jobs:
           GEMINI_FALLBACK_MODEL: ${{ vars.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite' }}
           DRY_RUN: ${{ inputs.dry_run || vars.DRY_RUN || '1' }}
           PREVIEW: ${{ inputs.preview }}
+          PYTHONUNBUFFERED: "1"
         run: |
           if [ "$PREVIEW" = "1" ]; then python preview.py; else python watcher.py; fi
 

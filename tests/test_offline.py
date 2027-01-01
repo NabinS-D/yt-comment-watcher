@@ -70,4 +70,13 @@ check("no second question in a row", s == [("a", "Good one, still hurts my head.
 s, *_ = run([thread("a", "U1", "@v", "hi", 1)], lambda p: {"drafts": ["It made $1.8 billion.\nWould you watch it twice?\nMore film stories here if you subscribe."]})
 check("first comment works", s and s[0][0] == "first")
 check("Hinglish does not get Devanagari", brain.problems("हाँ भाई", known="", comment="bhai sach hai kya") is not None and brain.problems("haan bhai sach hai", known="", comment="bhai sach hai kya") is None)
+import importlib, io, urllib.error
+w = importlib.reload(w); calls = []
+def fake(req, timeout=0):
+    calls.append(req.full_url.split("models/")[1].split(":")[0])
+    if calls[-1] == w.GEMINI_MODEL: raise urllib.error.HTTPError(req.full_url, 429, "x", {}, io.BytesIO(b"GenerateRequestsPerDayPerProject"))
+    return type("X", (), {"__enter__": lambda s: s, "__exit__": lambda *a: None, "read": lambda s: json.dumps({"candidates": [{"content": {"parts": [{"text": json.dumps({"a": 1})}]}}]}).encode()})()
+w.urllib.request.urlopen = fake
+w.ask("x"); w.ask("x")
+check("model without quota is asked once, then left alone", calls.count(w.GEMINI_MODEL) == 1 and len(calls) == 3)
 print("ALL GOOD" if not ok else f"{ok} FAILED"); sys.exit(bool(ok))
