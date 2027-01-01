@@ -3,7 +3,7 @@ On GitHub: Actions > YouTube Comment Watcher > Run workflow > preview = 1"""
 import json, os, sys
 import brain, watcher as w
 
-N = int(os.environ.get("PREVIEW_COUNT", "8") or "8")
+N = int(os.environ.get("PREVIEW_COUNT", "4") or "4")
 rows = [json.loads(x) for x in w.ACTIVITY_JSONL.read_text(encoding="utf-8").splitlines() if x.strip()]
 rows = [r for r in rows if r["action"] == "reply" and r["turn"] == 1][-N:]
 by_name, yts, cache, recent, voice, bad = {c["name"]: c for c in w.CHANNELS}, {}, {}, [], w.load_voice(), 0
@@ -22,6 +22,8 @@ for r in rows:
         print(f"NEW  : {a['text']}\n       ({a['mood']}: {a['means']})")
     except brain.NoReply as e:
         print(f"NEW  : (stays silent, {e})")
+    except w.Later as e:
+        print(f"NEW  : (waits, {e})")
     except Exception as e:
         bad += 1
         print(f"ERROR: {type(e).__name__}: {e}")

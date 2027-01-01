@@ -21,6 +21,7 @@ Answers comments on 4 channels like a friendly person who knows the topic. Runs 
 ## Fixed limits
 - Invitation to subscribe: only happy or curious viewers, once per viewer, never twice in a row under one video.
 - At most 3 answers per thread, 4 per viewer and day, 6 to 40 minutes after the comment.
+- "You got this wrong" goes to `needs_you.csv`, never an excuse from the script.
 - "Are you a bot?" is never answered by the script. Nabin answers that himself, honestly.
 - Our own channels never answer each other.
 
@@ -29,4 +30,6 @@ Edit any bot reply on YouTube in your own words. At the next run the edit become
 
 ## Settings (GitHub > Settings > Secrets and variables > Actions)
 Secrets: `YT_TOKEN_ND_EXPLAINS`, `YT_TOKEN_SOULBOUND_STUDIO`, `YT_TOKEN_RENUS_DIVINE_DIARY`, `YT_TOKEN_SIMPLY_EXPLAINED_3D`, `GEMINI_API_KEY`, optional `GROQ_API_KEY`.
-Variables, all optional: `DRY_RUN` (1 = only show, 0 = post), `GEMINI_MODEL` (writes, default `gemini-3.6-flash`), `GEMINI_FALLBACK_MODEL` (second look, default `gemini-3.5-flash-lite`).
+Variables, all optional: `DRY_RUN` (1 = only show, 0 = post), `GEMINI_MODEL` and `GEMINI_SECOND_MODEL` (write, default `gemini-3.6-flash` and `gemini-3.8-flash`), `GEMINI_FALLBACK_MODEL` (only checks, default `gemini-3.5-flash-lite`).
+
+Free keys have a daily limit per model. When both writing models are used up, comments wait for the next run after the reset (midnight Pacific time, 1:45 PM in Nepal in winter). Every preview uses the same limit, so do not run it often.

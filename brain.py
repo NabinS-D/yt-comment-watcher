@@ -34,7 +34,7 @@ EXAMPLES = {
 
 # ---------------------------------------------------------------- hard rules
 _AI_WORDS = re.compile(
-    r"\b(delve|unlock|unleash|game-changer|cutting-edge|harness|elevate|tapestry|realm|testament|undeniabl[ey]|nuanced?|masterclass|paradigm|"
+    r"\b(delve|unlock|unleash|game-changer|cutting-edge|harness|elevate|tapestry|realm|testament|undeniabl[ey]|nuanced?|masterclass|paradigm|spicy|"
     r"resonat\w+|underscore\w*|showcas\w+|visceral\w*|juxtapos\w+|heavy lifting|broader implications|speaks volumes|at the end of the day|"
     r"worth noting|this changes everything|here['’]s the thing|food for thought|mind[- ]?blow(n|ing)|blows my mind|definitely|certainly|unforgettable|unmatched|relentless(ly)?|does the talking|do the talking)\b"
     r"|isn['’]t just\b.{1,60}\bit['’]s\b|\bnot just\b.{1,50}\bbut\b",
@@ -42,7 +42,7 @@ _AI_WORDS = re.compile(
 )
 _FLATTERY = re.compile(
     r"^\W*(spot on|nailed it|you nailed|great (point|question|take|comment|observation)|(what an? )?(excellent|amazing|fantastic|fascinating|insightful)\b|absolutely[,!]|totally[,!]|couldn['’]t agree more|i hear you)"
-    r"|\b(bold|hot|great|solid|interesting) take\b|\byou (make|raise|bring up|have) an? \w+ point\b|\b(great|solid|good|excellent|valid) (point|call)\b|hard to argue with|thank you so much for|really appreciate you taking",
+    r"|\b(bold|hot|great|solid|interesting) take\b|\byou (make|raise|bring up|have) an? \w+ point\b|\b(great|solid|good|excellent|valid) (point|call)\b|hard to argue with|can['’]t argue with|fair hit|thank you so much for|really appreciate you taking",
     re.I,
 )
 _ARGUING = re.compile(
@@ -69,6 +69,13 @@ _OWNER = re.compile(
     r"\b(kill (myself|my self)|suicid\w*|end my life|want to die|self[- ]harm|आत्महत्या|मर जाना चाहत)"
     r"|\b(copyright (strike|claim|infring)\w*|dmca|lawyer|legal action|sue you|cease and desist)\b"
     r"|\b(sponsor(ship)?|collab(oration)?|business (inquiry|enquiry)|promotion deal|contact (me|email)|email you)\b",
+    re.I,
+)
+# somebody tells us we got something wrong: Nabin looks at it himself, a guess or an excuse would make it worse
+_MISTAKE = re.compile(
+    r"\bnothing to do with\b|\b(wrong|misleading|unrelated|different) (clip|footage|scene|interview|date|year|name|photo|picture|person|actor)\b|\bout of context\b"
+    r"|\b(that|this|it)( is|['’]s| was) (not true|false|incorrect|factually wrong|misinformation|fake news)\b|\b(you|video) (got|have|has) .{0,25}\bwrong\b|\bfact[- ]check\b|\bfactual(ly)? (error|mistake|wrong)"
+    r"|गलत (जानकारी|बताया|है)|\bgalat (bataya|hai|info)\b",
     re.I,
 )
 EMOJI = re.compile("[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF]")
@@ -190,7 +197,8 @@ def _json(raw: str) -> dict:
 
 def _tidy(s) -> str:
     s = str(s or "").strip().strip('"“”').strip()
-    s = re.sub(r"\s*[—–]\s*", ", ", s)          # the one AI habit that is safe to repair
+    s = re.sub(r"\s*[—–]\s*", ", ", s)          # two AI habits that are safe to repair
+    s = re.sub(r"\b[Dd]efinitely (\w)", lambda m: m.group(1).upper() if m.group(0)[0] == "D" else m.group(1), s)
     return re.sub(r"[ \t]+", " ", s)
 
 
@@ -220,7 +228,7 @@ STEP 3. WRITE 3 DRAFTS that are really different from each other (for example: o
 
 HOW WE TALK
 1. First react to exactly what THEY said. If they tell something personal (fell asleep, saw it with family), react to that, it is the most human part. Use their point, not the title of the video. If they make several points, answer the strongest one and the one aimed at us. If they say we are biased or wrong, face it openly in a few words, never walk around it.
-2. Their taste is theirs. If they prefer the other film or dislike ours, that is fine. Show you understood why, and if we see it differently, say it as our view ("for me", "I lean the other way because"), once and lightly, with one concrete reason. Never correct an opinion.
+2. Their taste is theirs. If they prefer the other film or dislike ours, that is fine. Show you understood why, and if we see it differently, say it as our view ("for me", "I lean the other way because"), once and lightly, with one concrete reason. Never correct an opinion, and never agree first and then argue in the same sentence ("fair point, but", "true, though").
 3. If they found a mistake or a weak spot, and the video shows they are right, say so simply. If you cannot tell, say we will check. Do not defend everything.
 4. If they got a FACT wrong and the video above proves it, give the fact kindly in one sentence. If it is not proven above, do not correct them.
 5. Not too soft either. We know this topic and have our own small opinions. Except for very short comments, bring ONE concrete thing: a scene, a film, a detail from the text above. Do not just agree and say their sentence again. No begging, no praise for a normal sentence, no thanking twice.
@@ -320,6 +328,8 @@ def reply(llm, ch: dict, *, title: str, desc: str, transcript: str, who: str, co
         raise NoReply("owner", "asks if this is a bot")
     if _OWNER.search(comment):
         raise NoReply("owner", "needs a real person")
+    if _MISTAKE.search(comment):
+        raise NoReply("owner", "says we got something wrong")
     history = list(history)
     ours = [m for w, m in history if w == ch["name"]]
     question_ok = not last_turn and not (ours and "?" in ours[-1])

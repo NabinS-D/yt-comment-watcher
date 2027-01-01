@@ -40,8 +40,10 @@ try:
 except Exception:
     YouTubeTranscriptApi = None
 
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.6-flash"                       # writes
-GEMINI_FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip() or "gemini-3.5-flash-lite"  # second look, and writes when the first one is busy
+# Two strong models write, each has its own free daily limit. The light one only checks: its own answers were too weak.
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.6-flash"
+GEMINI_SECOND_MODEL = os.environ.get("GEMINI_SECOND_MODEL", "").strip() or "gemini-3.8-flash"
+GEMINI_CHECK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip() or "gemini-3.5-flash-lite"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
@@ -140,6 +142,10 @@ class SweepError(Exception):
     pass
 
 
+class Later(Exception):
+    """Both writing models are out of free requests. Comments wait, nothing weak is posted"""
+
+
 def _gemini_url(model: str) -> str:
     return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
@@ -224,10 +230,12 @@ def _call_groq_once(prompt: str, model: str, strict: bool) -> str:
 
 def ask(prompt: str, strict: bool = False) -> str:
     """One model call. strict = the second look, done by the other model first, so nobody marks his own homework"""
-    gem = [m for m in dict.fromkeys([GEMINI_FALLBACK_MODEL, GEMINI_MODEL] if strict else [GEMINI_MODEL, GEMINI_FALLBACK_MODEL]) if m]
-    chain = [(_call_gemini_once, m) for m in gem if GEMINI_KEY] + [(_call_groq_once, m) for m in dict.fromkeys([GROQ_MODEL, GROQ_FALLBACK_MODEL]) if GROQ_KEY and m]
-    if not chain:
-        raise SweepError("Neither GEMINI_API_KEY nor GROQ_API_KEY is set")
+    writers = [(_call_gemini_once, m) for m in dict.fromkeys([GEMINI_MODEL, GEMINI_SECOND_MODEL]) if GEMINI_KEY]
+    checkers = [(_call_gemini_once, GEMINI_CHECK_MODEL)] if GEMINI_KEY else []
+    groq = [(_call_groq_once, m) for m in dict.fromkeys([GROQ_MODEL, GROQ_FALLBACK_MODEL]) if GROQ_KEY]
+    if not writers:
+        raise SweepError("GEMINI_API_KEY is not set")
+    chain = checkers + groq + writers if strict else writers
     last = ""
     for call, model in chain:
         if model in _RESTING:
@@ -242,6 +250,8 @@ def ask(prompt: str, strict: bool = False) -> str:
         except (SweepError, ValueError) as e:
             last = str(e)
             print(f"  [{'check' if strict else 'write'}] {last} after {time.time() - t0:.0f}s, next model", flush=True)
+    if not strict and all(m in _RESTING for _, m in writers):
+        raise Later(last)
     raise SweepError(f"no model gave a usable answer ({last})")
 
 
@@ -594,6 +604,8 @@ def sweep_channel(ch: dict, state: dict, budget: dict, posted: dict, voice: dict
             except NoReply as e:
                 tries[vid] = tries.get(vid, 0) + 1
                 print(f"  [quiet] first comment on {vid}: {e}")
+            except Later as e:
+                print(f"  [later] first comment on {vid}: {e}")
             except SweepError as e:
                 print(f"  [warn] first comment on {vid}: {e}")
                 budget["errors"] += 1
@@ -836,6 +848,9 @@ def sweep_channel(ch: dict, state: dict, budget: dict, posted: dict, voice: dict
             if e.kind != "failed" or tries[target_dedupe_id] >= MAX_TRIES_PER_COMMENT:
                 replied_ids[target_dedupe_id] = e.kind
             continue
+        except Later as e:
+            print(f"  [later] no free requests left right now ({e}). Comments wait for the next run")
+            break
         except SweepError as e:
             print(f"  [warn] reply on {target_dedupe_id}: {e}")
             budget["errors"] += 1
@@ -899,7 +914,7 @@ def sweep_channel(ch: dict, state: dict, budget: dict, posted: dict, voice: dict
 
 
 def main() -> int:
-    print(f"=== YT Comment Watcher | DRY_RUN={DRY_RUN} | model={GEMINI_MODEL} ===")
+    print(f"=== YT Comment Watcher | DRY_RUN={DRY_RUN} | write={GEMINI_MODEL}, {GEMINI_SECOND_MODEL} check={GEMINI_CHECK_MODEL} ===")
     state = load_state()
     budget = {"first": 0, "replies": 0, "errors": 0}
     posted, voice = bot_replies(), load_voice()

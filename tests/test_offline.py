@@ -71,12 +71,20 @@ s, *_ = run([thread("a", "U1", "@v", "hi", 1)], lambda p: {"drafts": ["It made $
 check("first comment works", s and s[0][0] == "first")
 check("Hinglish does not get Devanagari", brain.problems("हाँ भाई", known="", comment="bhai sach hai kya") is not None and brain.problems("haan bhai sach hai", known="", comment="bhai sach hai kya") is None)
 import importlib, io, urllib.error
-w = importlib.reload(w); calls = []
+w = importlib.reload(w); calls, limit = [], ["gemini-3.6-flash"]
 def fake(req, timeout=0):
     calls.append(req.full_url.split("models/")[1].split(":")[0])
-    if calls[-1] == w.GEMINI_MODEL: raise urllib.error.HTTPError(req.full_url, 429, "x", {}, io.BytesIO(b"GenerateRequestsPerDayPerProject"))
+    if calls[-1] in limit: raise urllib.error.HTTPError(req.full_url, 429, "x", {}, io.BytesIO(b"GenerateRequestsPerDayPerProject"))
     return type("X", (), {"__enter__": lambda s: s, "__exit__": lambda *a: None, "read": lambda s: json.dumps({"candidates": [{"content": {"parts": [{"text": json.dumps({"a": 1})}]}}]}).encode()})()
 w.urllib.request.urlopen = fake
 w.ask("x"); w.ask("x")
 check("model without quota is asked once, then left alone", calls.count(w.GEMINI_MODEL) == 1 and len(calls) == 3)
+check("the second strong model takes over", calls[1] == calls[2] == "gemini-3.8-flash")
+limit.append("gemini-3.8-flash")
+try: w.ask("x"); late = False
+except w.Later: late = True
+check("no requests left: waits, the light model never writes", late and "gemini-3.5-flash-lite" not in calls)
+w.ask("x", strict=True); check("the light model only checks", calls[-1] == "gemini-3.5-flash-lite")
+s, _, _, _, _, d = run([mine, thread("a", "U1", "@v", "2:13 which actor was she talking about? Nothing to do with the freeze.", 60)], say("We just included it to show something."))
+check("a possible mistake goes to Nabin, no excuses", not s and "wrong" in (d / "n.csv").read_text())
 print("ALL GOOD" if not ok else f"{ok} FAILED"); sys.exit(bool(ok))
